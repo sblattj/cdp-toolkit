@@ -15,6 +15,7 @@
  * list_contexts is valid in a later call until its frame navigates.
  */
 import type { PageConnection } from "./session.ts";
+import { sendWaking } from "./wake.ts";
 import type { ExecutionContextInfo, SettleOptions } from "../contexts.ts";
 
 interface RawContext {
@@ -67,7 +68,7 @@ export class ContextTracker {
     );
     if (runtimeAlreadyEnabled) await this.conn.send("Runtime.disable").catch(() => undefined);
     this.lastChange = Date.now();
-    await this.conn.send("Runtime.enable");
+    await sendWaking(this.conn, "Runtime.enable");
   }
 
   /**

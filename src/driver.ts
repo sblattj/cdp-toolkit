@@ -273,6 +273,9 @@ export interface NavigateResult {
   /** Which direction a `history` traversal actually moved. Present only for a history navigation,
    *  the same way `reloaded` is present only for a reload. */
   traversed?: "back" | "forward";
+  /** Present when a reload brought back a tab the browser had discarded (issue #25): its load
+   *  events could not be awaited, so waitedFor is "committed". */
+  woke?: "discarded";
   waitedFor: "load" | "domcontentloaded" | "committed" | "timeout";
 }
 

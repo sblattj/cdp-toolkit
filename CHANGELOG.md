@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.9.2] - 2026-11-29
+
+### Fixed
+
+- **A discarded background tab fails in about 1s instead of hanging for 15s (#25).** On a tab the browser has unloaded (Chrome memory saver, Vivaldi hibernate), `Runtime.enable`, `Page.enable` and every other renderer command are held until the tab reloads, so `evaluate_script` and the other tools waited out the full timeout and then reported only `'Runtime.enable' timed out after 15000ms`. Every domain enable now goes through `sendWaking` (`src/cdp/wake.ts`). After about 600ms with no answer, it sends `Page.setWebLifecycleState {state:'active'}` to wake a frozen tab. This runs browser-side and never takes focus: no `Target.activateTarget`, no bring-to-front. If the tab is still silent, it fails with a `tab is discarded` error (code `timeout`) and a hint to reload with `navigate_page {reload: true}`. It fails when a 1x1 screenshot shows the tab has no renderer, or when the current history entry reads `reload`, which every entry of a discarded tab does. Any other silent tab is treated as busy and waited for, as before. `navigate_page {reload: true}` now reloads a discarded tab without needing `Page.enable` first and reports `woke: "discarded"`. A failed enable no longer stays marked as enabled. `test/wake.test.ts` covers the decision rows. `bun run discarded:smoke` runs the whole flow through the MCP server and the CLI on a throwaway headless Vivaldi (its own profile and port, stopped by an EXIT trap).
+
 ## [3.9.1] - 2026-11-27
 
 ### Fixed

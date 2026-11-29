@@ -16,6 +16,7 @@ import { currentEndpoint } from "../endpoints.ts";
 import { BEACON_READ_EXPRESSION, BEACON_SOURCE, BeaconSessions, RENDERER_PROBE_EXPRESSION, RENDERER_PROBE_TIMEOUT_MS, sendInput } from "../activity.ts";
 import { resolveUid } from "../tools/snapshot.ts";
 import { ContextTracker } from "./contexts.ts";
+import { isTabAsleepError, sendWaking } from "./wake.ts";
 import {
   CONTEXT_AUTO_NEEDS_SELECTOR, autoCandidates, describeContext, parseContextSelector, pickExecutionContext, resolveSettle,
   type ContextEvalRow, type ExecutionContextInfo, type SettleOptions,
@@ -793,7 +794,14 @@ class CdpPageDriver implements PageDriver {
   private async ensureDomain(name: string): Promise<void> {
     if (this.enabledDomains.has(name)) return;
     this.enabledDomains.add(name);
-    await this.conn.send(`${name}.enable`);
+    // sendWaking (./wake.ts): a frozen tab is woken without focus, a discarded one fails in ~1s
+    // instead of the 15s timeout. A failed enable is un-marked so the next call tries again.
+    try {
+      await sendWaking(this.conn, `${name}.enable`);
+    } catch (e) {
+      this.enabledDomains.delete(name);
+      throw e;
+    }
   }
   /**
    * THE INPUT DISPATCH CHOKE POINT for Chrome. Every synthesized-input command
@@ -834,7 +842,13 @@ class CdpPageDriver implements PageDriver {
   private async ensureDomainSoft(name: string): Promise<void> {
     if (this.enabledDomains.has(name)) return;
     this.enabledDomains.add(name);
-    await this.conn.send(`${name}.enable`).catch(() => undefined);
+    await sendWaking(this.conn, `${name}.enable`).catch((e: unknown) => {
+      // A discarded tab is not a soft failure: everything after the enable would hang too.
+      if (isTabAsleepError(e)) {
+        this.enabledDomains.delete(name);
+        throw e;
+      }
+    });
   }
   /**
    * The history entry exactly one step `direction` from the current one. Throws when there is
@@ -854,9 +868,35 @@ class CdpPageDriver implements PageDriver {
     }
     return entry;
   }
+  /**
+   * Reload a discarded tab (issue #25). Page.enable is still queued, so the load events cannot be
+   * awaited the usual way: send Page.reload, which does not activate the tab, then wait for the
+   * renderer to answer Page.enable, which it does once the reload has committed.
+   */
+  private async reloadDiscarded(opts: NavigateOptions): Promise<NavigateResult> {
+    const timeoutMs = opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {};
+    await this.conn.send("Page.reload", { ignoreCache: opts.ignoreCache === true }, timeoutMs);
+    await this.conn.send("Page.enable", {}, timeoutMs);
+    this.enabledDomains.add("Page");
+    const tree = await this.conn.send<{ frameTree?: { frame?: { id?: string; url?: string } } }>("Page.getFrameTree").catch(() => undefined);
+    return {
+      url: tree?.frameTree?.frame?.url ?? opts.url ?? "",
+      contextId: tree?.frameTree?.frame?.id ?? "",
+      reloaded: true,
+      woke: "discarded",
+      waitedFor: "committed",
+    };
+  }
   async navigate(opts: NavigateOptions): Promise<NavigateResult> {
-    await this.ensureDomain("Page");
     const reload = opts.reload === true;
+    try {
+      await this.ensureDomain("Page");
+    } catch (e) {
+      // A discarded tab answers Page.reload (browser-side) but not Page.enable: reload is the
+      // documented way back (issue #25), so it must not fail on the enable it is there to fix.
+      if (!reload || !isTabAsleepError(e)) throw e;
+      return this.reloadDiscarded(opts);
+    }
     const history = opts.history;
     if (!reload && !history && !opts.url) throw driverError("page-error", "navigate: 'url' is required unless reload:true");
     // Resolved BEFORE the milestone waiters are armed: a refused traversal must throw without

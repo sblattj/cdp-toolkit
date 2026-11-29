@@ -17,6 +17,7 @@
 import { CdpError, withPage } from "../client.ts";
 import type { PageConnection } from "../client.ts";
 import type { TargetSelector } from "../types.ts";
+import { sendWaking } from "../cdp/wake.ts";
 
 /** A CDP RemoteObject as returned by Runtime.evaluate / Runtime.callFunctionOn. */
 interface RemoteObject {
@@ -132,7 +133,7 @@ export async function evaluateScript(args: EvaluateScriptArgs): Promise<unknown>
   const callArgs = args.args;
 
   return withPage(args.target, async (conn) => {
-    await conn.send("Runtime.enable");
+    await sendWaking(conn, "Runtime.enable");
     if (callArgs && callArgs.length > 0) {
       return evaluateFunction(conn, expression, awaitPromise, callArgs);
     }
@@ -142,7 +143,8 @@ export async function evaluateScript(args: EvaluateScriptArgs): Promise<unknown>
 
 /*
  * CDP methods/domains used:
- *   - Runtime.enable
+ *   - Runtime.enable             (via cdp/wake.ts sendWaking: Page.setWebLifecycleState / a 1x1
+ *                                  Page.captureScreenshot only when it stalls, issue #25)
  *   - Runtime.evaluate           (no-args expression path; returnByValue + awaitPromise)
  *   - Runtime.callFunctionOn     (args path: expression treated as a function literal, called on globalThis)
  *

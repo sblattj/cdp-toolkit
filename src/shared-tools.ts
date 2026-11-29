@@ -599,6 +599,8 @@ export interface LegacyNavigateResult {
   reloaded?: boolean;
   /** Present only on a history traversal, mirroring how `reloaded` is present only on a reload. */
   traversed?: "back" | "forward";
+  /** Present when the reload brought back a tab the browser had discarded (issue #25). */
+  woke?: "discarded";
   waitedFor: "load" | "domcontentloaded" | "frameStoppedLoading" | "navigate-only";
 }
 
@@ -656,6 +658,7 @@ export async function navigatePage(
       frameId: r.contextId,
       ...(r.reloaded ? { reloaded: r.reloaded } : {}),
       ...(r.traversed ? { traversed: r.traversed } : {}),
+      ...(r.woke ? { woke: r.woke } : {}),
       waitedFor: toLegacyWaitedFor(r.waitedFor),
     };
   });
