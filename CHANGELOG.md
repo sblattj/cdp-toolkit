@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.10.0] - 2026-11-30
+
+### Added
+
+- **`helium` is a supported `cdp install --browser` choice.** Wired like `vivaldi`: binary detection (`HELIUM_BIN`, `/Applications/Helium.app/Contents/MacOS/Helium`, `helium` on PATH), the Chromium launch flags with a dedicated profile (`~/.cdp-toolkit/helium-profile`), default port 9222, alias `cdp-helium`, and the wizard help and errors. Verified on macOS (Helium 0.22.5.1, Chromium 158); the Linux binary names are unverified.
+
 ## [3.9.2] - 2026-11-29
 
 ### Fixed

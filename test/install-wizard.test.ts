@@ -89,6 +89,10 @@ describe("parseInstallArgs", () => {
     expect(() => parseInstallArgs(["--browser", "safari"])).toThrow(/browser/);
   });
 
+  test("--browser helium is accepted", () => {
+    expect(parseInstallArgs(["--browser", "helium"]).browser).toBe("helium");
+  });
+
   test("--browser vivaldi is accepted", () => {
     expect(parseInstallArgs(["--browser", "vivaldi"]).browser).toBe("vivaldi");
   });
@@ -130,6 +134,13 @@ describe("composeServerConfig vivaldi", () => {
   test("vivaldi → identical env shape to chrome", () => {
     const cfg = composeServerConfig("vivaldi", 9345);
     expect(cfg.env).toEqual({ CDP_BASE: "http://127.0.0.1:9345" });
+  });
+});
+
+describe("composeServerConfig helium", () => {
+  test("helium → identical env shape to chrome", () => {
+    const cfg = composeServerConfig("helium", 9222);
+    expect(cfg.env).toEqual({ CDP_BASE: "http://127.0.0.1:9222" });
   });
 });
 

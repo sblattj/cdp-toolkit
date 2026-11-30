@@ -10,7 +10,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
-export type BrowserChoice = "arc" | "chrome" | "firefox" | "vivaldi";
+export type BrowserChoice = "arc" | "chrome" | "firefox" | "vivaldi" | "helium";
 
 export interface BrowserInfo {
   choice: BrowserChoice;
@@ -40,7 +40,7 @@ export interface RcAppendResult {
 
 /**
  * Per-choice candidate lists, built fresh on every call so env var overrides (CHROME_BIN /
- * ARC_BIN / VIVALDI_BIN / FIREFOX_BIN) are read live rather than captured once at module load — important for
+ * ARC_BIN / VIVALDI_BIN / HELIUM_BIN / FIREFOX_BIN) are read live rather than captured once at module load — important for
  * tests that set/restore these env vars around a single call.
  *
  * macOS-first, Linux fallback. Order mirrors the spec: env override, then the macOS .app bundle
@@ -61,6 +61,14 @@ const CANDIDATE_BUILDERS: Record<BrowserChoice, () => Array<string | undefined>>
     "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
     "vivaldi",
     "/usr/bin/vivaldi",
+  ],
+  // macOS path VERIFIED (Helium 0.22.5.1, bundle net.imput.helium). Linux names are UNVERIFIED:
+  // Helium ships as an AppImage/tarball whose binary is usually `helium`.
+  helium: () => [
+    process.env.HELIUM_BIN,
+    "/Applications/Helium.app/Contents/MacOS/Helium",
+    "helium",
+    "/usr/bin/helium",
   ],
   firefox: () => [
     process.env.FIREFOX_BIN,
@@ -119,7 +127,7 @@ export function defaultAliasName(choice: BrowserChoice): string {
 }
 
 /**
- * The launch flags only (no binary). Chrome, Arc and Vivaldi are all Chromium-based and accept
+ * The launch flags only (no binary). Chrome, Arc, Vivaldi and Helium are all Chromium-based and accept
  * Chrome's flags, so they share a shape: --remote-debugging-port plus a DEDICATED
  * --user-data-dir. The dedicated profile is required, not cosmetic — Chrome silently ignores
  * --remote-debugging-port when it hands off to an already-running instance on the default

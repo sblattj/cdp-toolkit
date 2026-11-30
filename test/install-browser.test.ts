@@ -42,11 +42,12 @@ async function withEnv<T>(key: string, value: string | undefined, fn: () => Prom
 /* ------------------------------- defaultAliasName ------------------------------- */
 
 describe("defaultAliasName", () => {
-  test("is cdp-<choice> for all four browsers", () => {
+  test("is cdp-<choice> for all five browsers", () => {
     expect(defaultAliasName("chrome")).toBe("cdp-chrome");
     expect(defaultAliasName("arc")).toBe("cdp-arc");
     expect(defaultAliasName("firefox")).toBe("cdp-firefox");
     expect(defaultAliasName("vivaldi")).toBe("cdp-vivaldi");
+    expect(defaultAliasName("helium")).toBe("cdp-helium");
   });
 });
 
@@ -72,6 +73,12 @@ describe("browserLaunchArgs", () => {
     const args = browserLaunchArgs({ choice: "vivaldi", port: 9223 });
     expect(args.some((a) => a === "--remote-debugging-port=9223")).toBe(true);
     expect(args.find((a) => a.startsWith("--user-data-dir="))).toContain("vivaldi-profile");
+  });
+
+  test("helium includes --remote-debugging-port= and --user-data-dir=", () => {
+    const args = browserLaunchArgs({ choice: "helium", port: 9222 });
+    expect(args.some((a) => a === "--remote-debugging-port=9222")).toBe(true);
+    expect(args.find((a) => a.startsWith("--user-data-dir="))).toContain("helium-profile");
   });
 
   test("firefox includes --remote-debugging-port, --marionette, --no-remote, --profile", () => {
@@ -150,6 +157,19 @@ describe("aliasLine", () => {
         const line = aliasLine({ choice: "vivaldi", port: 9223 });
         expect(line).toBe(
           `alias cdp-vivaldi='${binPath} --remote-debugging-port=9223 --user-data-dir=$HOME/.cdp-toolkit/vivaldi-profile'`,
+        );
+      });
+    });
+  });
+
+  test("helium: HELIUM_BIN override drives the alias line", async () => {
+    await withTmp(async (dir) => {
+      const binPath = join(dir, "helium-bin");
+      writeFileSync(binPath, "");
+      await withEnv("HELIUM_BIN", binPath, () => {
+        const line = aliasLine({ choice: "helium", port: 9222 });
+        expect(line).toBe(
+          `alias cdp-helium='${binPath} --remote-debugging-port=9222 --user-data-dir=$HOME/.cdp-toolkit/helium-profile'`,
         );
       });
     });
