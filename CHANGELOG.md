@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.11.0] - 2026-11-30
+
+### Added
+
+- **Agent grid: an opt-in overlay that shows what your agents are doing (#26, macOS).** `cdp agent-grid enable` installs a LaunchAgent and starts a watcher. The watcher shows a live thumbnail of every tab any cdp-toolkit process is driving, in an always-on-top grid in the top-left of the screen. One tile is up to half the screen wide. Tiles shrink as more appear, up to 8, and stay in the left half. Each tile has a caption: `CDP_AGENT_LABEL` or `pid-N`, the site, and the last tool. The overlay is a native non-activating `NSPanel`. It never takes focus, clicks pass through it, and it is compiled from bundled Swift source with the system `swiftc` on first use. Ctrl+Opt+Cmd+G shows or hides it (`--hotkey` changes the key), and it shows itself again when a new tab starts being automated. Activity comes from the toolkit's own lease check (`assertLeaseOk`, `src/leases.ts`) and tab-creation record (`recordOrigin`, `src/origins.ts`). These write throttled `agentgrid-active-*.json` files to `CDP_ARTIFACT_DIR`, but only while a watcher is running. With the grid off, nothing is written and no extra CDP traffic is sent. The watcher attaches only to the tab ids it shows (`Target.attachToTarget`). It never calls `setAutoAttach`, so new tabs are never paused, and it never activates a tab. Background tabs, which get no screencast frames, are refreshed with a scaled screenshot. `cdp agent-grid status` and `disable` round it out. `test/agent-grid.test.ts` covers the layout (1 to 8 tiles on 4 screen sizes) and activity detection. `bun run agent-grid:smoke` runs two CLI lanes against a throwaway headless browser behind a counting proxy. With `--base <old checkout>`, it proves that grid-off traffic matches the code before this feature.
+
 ## [3.10.0] - 2026-11-30
 
 ### Added
