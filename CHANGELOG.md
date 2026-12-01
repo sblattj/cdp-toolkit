@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.11.1] - 2026-11-30
+
+### Fixed
+
+- **`bun test` no longer runs a Firefox it merely finds on disk (#27).** The live Firefox test gate (`test/helpers/firefox160.ts`) used to pick `/Applications/Firefox.app` on its own and run `firefox --version` when the module loaded. Five test files import it, so every `bun test` executed the binary. On a Mac where that Firefox was never opened, Gatekeeper put its "downloaded from the Internet" dialog in front of the user. Live Firefox tests now run only with an explicit `FIREFOX_BIN` (CI already sets one). For a binary inside a macOS `.app`, the version comes from the bundle's `Info.plist`, never from running it. `test/firefox160-gate.test.ts` checks this with fake binaries that leave a marker file when run. Tests only; the published package is unchanged.
+
 ## [3.11.0] - 2026-11-30
 
 ### Added
