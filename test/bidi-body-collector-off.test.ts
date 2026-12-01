@@ -13,7 +13,7 @@ import { createFirefoxDriver } from "../src/bidi/driver.ts";
 import type { BrowserDriver, PageDriver } from "../src/driver.ts";
 import { isDriverError } from "../src/driver.ts";
 
-// Same gate as bidi-input-ff160: an explicit FIREFOX_BIN or the macOS app. A bare `firefox` on PATH (a CI
+// Same gate as bidi-input-ff160: an explicit FIREFOX_BIN only (#27), never a discovered install. A bare `firefox` on PATH (a CI
 // runner's stub) can take longer than the launch timeout to open its debug port on a cold start.
 const HAVE_FIREFOX = HAVE_FIREFOX_160;
 const live = HAVE_FIREFOX ? describe : describe.skip;

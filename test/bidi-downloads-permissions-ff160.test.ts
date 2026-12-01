@@ -11,7 +11,7 @@
  * functions — not raw BiDi. The profile's own download dir is pointed at a temp folder so the
  * "back to normal behavior" download is observable and never lands in the real ~/Downloads.
  */
-import { HAVE_FIREFOX_160 } from "./helpers/firefox160.ts";
+import { FIREFOX_BIN, HAVE_FIREFOX_160 } from "./helpers/firefox160.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +25,7 @@ import {
 import { DOWNLOADS_DIR } from "../src/tools/browser-session.ts";
 import { FIREFOX_TOOLS } from "../src/firefox-tools.ts";
 
-const FIREFOX_BIN = [process.env.FIREFOX_BIN, "/Applications/Firefox.app/Contents/MacOS/firefox"].find((p) => p && existsSync(p));
+// Explicit FIREFOX_BIN only (#27): a Firefox found in /Applications is never run implicitly.
 
 /* ------------------------------------ unit ------------------------------------ */
 
