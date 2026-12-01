@@ -130,6 +130,9 @@ async function enable(argv: string[]): Promise<number> {
   if (script.includes("/.bun/install/cache/") || script.includes("/_npx/")) {
     console.log("note: this cdp lives in a package-runner cache that can be pruned. Install it globally and re-run enable if the watcher stops.");
   }
+  if (/\/(fnm|\.nvm|\.volta|\.asdf|mise)\//.test(process.execPath)) {
+    console.log(`note: the watcher runs ${process.execPath}, a version-managed runtime. Re-run enable after switching or removing that version.`);
+  }
   return 0;
 }
 

@@ -213,7 +213,10 @@ export async function runWatcher(opts: WatcherOptions): Promise<void> {
     }
     let liveIds: Set<string>;
     try {
-      liveIds = new Set((await listTargets()).filter((t) => t.type === "page").map((t) => t.id));
+      // "other" too: another process's CDP_HIDDEN_TABS tab is listed as type "other" (only the owning
+      // process relabels it, cdp/hiddenTabs.ts markHiddenTargets). Only ids with an activity record are
+      // ever tiled, so a browser's own "other" targets never show.
+      liveIds = new Set((await listTargets()).filter((t) => t.type === "page" || t.type === "other").map((t) => t.id));
     } catch (err) {
       log(`target list failed: ${(err as Error).message}`);
       return;

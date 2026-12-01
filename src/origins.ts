@@ -108,8 +108,11 @@ export async function recordOrigin(
     createdAt: opts.now ?? Date.now(),
   };
   // A tab this toolkit just opened is a tab an agent is driving: light its grid tile now
-  // rather than on the next call. No-op unless a grid watcher is running; never throws.
-  await noteActivity(backend, targetId, { label: opts.label, now: opts.now });
+  // rather than on the next call. No-op unless a grid watcher is running; never throws. The caption
+  // names the driving PROCESS (CDP_AGENT_LABEL), not this tab's lease label, which new_page fills
+  // with defaultLabel() when the caller gives none; and "now", not opts.now, which a re-record of an
+  // existing tab (shared-tools.ts) sets to the tab's original creation time.
+  await noteActivity(backend, targetId);
   const file = originFile(backend, targetId);
   try {
     await mkdir(leaseDir(), { recursive: true });

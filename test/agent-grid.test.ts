@@ -147,9 +147,12 @@ describe("activity records", () => {
 
   test("ON: recordOrigin (a tab the toolkit just opened) writes a record", async () => {
     turnOn();
-    await recordOrigin("chrome", "NEWTAB", { label: "lane-b" });
+    process.env.CDP_AGENT_LABEL = "lane-b";
+    // the tab's own lease label (or new_page's pid-N default) is not the lane name
+    await recordOrigin("chrome", "NEWTAB", { label: "pid-123", now: 1 });
     const recs = await listActive();
     expect(recs.map((r) => [r.targetId, r.label])).toEqual([["NEWTAB", "lane-b"]]);
+    expect(Date.now() - recs[0]!.at).toBeLessThan(5_000);
   });
 
   test("the lease and origin readers ignore agentgrid files", async () => {
