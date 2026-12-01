@@ -83,6 +83,7 @@
     "firefox:coord:smoke": "bun run ./test/firefox-session-coord-smoke.ts",
     "firefox:multi:smoke": "bun run ./test/firefox-multi-agent-smoke.ts",
     "lease:smoke": "bun run ./test/lease-smoke.ts",
+    "agent-grid:smoke": "bun run ./test/agent-grid-smoke.ts --overlay",
     "staleness:smoke": "bun run ./test/staleness-smoke.ts",
     "input:smoke": "bun run ./test/input-smoke.ts",
     "extension:smoke": "bun run ./test/extension-smoke.ts",

@@ -29,6 +29,7 @@ import { resolveBackend, stripBrowserFlag, stripConnectFlag, startFirefoxSession
 import { toolAvailability } from "./capabilities.ts";
 import { FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, withLeaseScope } from "./leases.ts";
+import { withToolName } from "./agent-grid/activity.ts";
 import { ENDPOINTS_FIREFOX_MESSAGE, stripEndpointArgs, usesEndpointArgs, withEndpointScope } from "./endpoints.ts";
 import { MANIFEST } from "./manifest.ts";
 import { assertAllowed } from "./policy.ts";
@@ -261,6 +262,12 @@ async function main(): Promise<number> {
   if (rawArgv[0] === "install") {
     return await runInstaller(rawArgv.slice(1));
   }
+  // `agent-grid` is CLI-only for the same reason (#26): a per-machine opt-in switch, not a tool.
+  // Imported lazily so ordinary tool calls never load the overlay code.
+  if (rawArgv[0] === "agent-grid") {
+    const { runAgentGrid } = await import("./agent-grid/command.ts");
+    return await runAgentGrid(rawArgv.slice(1));
+  }
 
   const { kind: browser, endpoint } = resolveBackend(rawArgv);
   const parsed = parseArgv(stripConnectFlag(stripBrowserFlag(rawArgv)));
@@ -347,7 +354,7 @@ async function main(): Promise<number> {
   // mcp.ts does. `--lease <token>` lands in parsed.args like any other flag, so
   // no tool signature changes and a tool added later is covered for free.
   const tool = parsed.tool;
-  return withLeaseScope(leaseFromArgs(parsed.args), async () => {
+  return withToolName(tool, () => withLeaseScope(leaseFromArgs(parsed.args), async () => {
     if (browser === "chrome") {
       const fn = TOOLS[tool];
       // Same endpoint scope as mcp.ts's runTool: the endpoint:<name>/ prefix (or
@@ -384,7 +391,7 @@ async function main(): Promise<number> {
     } finally {
       await session.dispose();
     }
-  });
+  }));
 }
 
 /** Callbacks of every write made through emit(), awaited by exitAfterFlush before it exits. */

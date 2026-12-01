@@ -48,6 +48,7 @@ import { disposePopupWatchers } from "./cdp/popupWatch.ts";
 import { toolAvailability } from "./capabilities.ts";
 import { FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, markLongLivedProcess, withLeaseScope } from "./leases.ts";
+import { withToolName } from "./agent-grid/activity.ts";
 import { allEndpoints, endpointConfig, ENDPOINTS_FIREFOX_MESSAGE, stripEndpointArgs, usesEndpointArgs, withEndpointScope } from "./endpoints.ts";
 import { isListed, resolveProfile, TOOL_GROUP, TOOL_GROUPS, GROUP_TOOLS } from "./toolGroups.ts";
 import { TOOL_DOCS } from "./toolDocs.ts";
@@ -444,7 +445,8 @@ async function runTool(name: string, args: unknown) {
   // down to whichever resolution path the tool eventually reaches, so a tool
   // added tomorrow is covered with no action from whoever writes it. Reading
   // 'lease' off args here is the only place the MCP layer knows the key exists.
-  return withLeaseScope(leaseFromArgs(args), async () => {
+  // The tool name rides an async scope too, for the agent grid's tile caption only.
+  return withToolName(name, () => withLeaseScope(leaseFromArgs(args), async () => {
     if (BROWSER === "chrome") {
       const fn = dispatch[name];
       if (!fn) return { content: [{ type: "text" as const, text: `unknown tool: ${name}` }], isError: true };
@@ -485,7 +487,7 @@ async function runTool(name: string, args: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return { content: [{ type: "text" as const, text: `Error: ${message}` }], isError: true };
     }
-  });
+  }));
 }
 
 /**

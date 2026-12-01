@@ -35,6 +35,7 @@ import { join } from "node:path";
 import type { BrowserDriver, PageInfo } from "./driver.ts";
 import { BACKEND_KEY_SOURCE, defaultLabel, leaseDir, listLeases, type LeaseBackend } from "./leases.ts";
 import { reserveAgentTab } from "./ownedTabs.ts";
+import { noteActivity } from "./agent-grid/activity.ts";
 
 /** What list_pages can say about where a tab came from. There is deliberately
  *  no "human": see the file header. */
@@ -106,6 +107,9 @@ export async function recordOrigin(
     pid: process.pid,
     createdAt: opts.now ?? Date.now(),
   };
+  // A tab this toolkit just opened is a tab an agent is driving: light its grid tile now
+  // rather than on the next call. No-op unless a grid watcher is running; never throws.
+  await noteActivity(backend, targetId, { label: opts.label, now: opts.now });
   const file = originFile(backend, targetId);
   try {
     await mkdir(leaseDir(), { recursive: true });

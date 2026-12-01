@@ -30,6 +30,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { currentEndpoint, leaseNamespace, type Endpoint } from "./endpoints.ts";
+import { noteActivity } from "./agent-grid/activity.ts";
 
 /** Opaque ownership token. Hold it, pass it back, never parse or build one. */
 export type LeaseToken = string;
@@ -435,6 +436,18 @@ function describeTarget(targetId: string, ctx: LeaseCheckContext): string {
  * situations differ in kind, not degree.
  */
 export async function assertLeaseOk(
+  backend: LeaseBackend,
+  targetId: string,
+  ctx: LeaseCheckContext = {},
+): Promise<void> {
+  await checkLease(backend, targetId, ctx);
+  // The call is allowed to drive this tab: tell the agent grid (src/agent-grid/activity.ts),
+  // AFTER the check so a refused call never lights a tile. A no-op unless a grid watcher is
+  // running; never throws.
+  await noteActivity(backend, targetId, { url: ctx.url });
+}
+
+async function checkLease(
   backend: LeaseBackend,
   targetId: string,
   ctx: LeaseCheckContext = {},
