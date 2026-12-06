@@ -1,4 +1,4 @@
-// Hidden tabs (CDP_HIDDEN_TABS=1, MCP server only): new_page opens a {background:true, hidden:true}
+// Hidden tabs (CDP_HIDDEN_TABS=always, MCP server only): new_page opens a {background:true, hidden:true}
 // target on one held owner connection, so the browser app never comes to the front.
 // Unit half: HiddenTabOwner against a fake connection. Driver half: the real CdpBrowserDriver
 // against FakeCdpServer, with the gate off, env-only (CLI), and on.
@@ -7,7 +7,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSettledTarget, CdpBrowserDriver } from "../src/cdp/driver.ts";
+import { performanceTrace } from "../src/tools/performance.ts";
 import {
+  assertUrlOpensIn,
   DEFAULT_HIDDEN_TABS_MAX,
   disposeHiddenTabs,
   HiddenTabCapError,
@@ -19,7 +21,7 @@ import {
 import { chromeLeaseBackend, markLongLivedProcess, readLease, withLeaseScope } from "../src/leases.ts";
 import { withEndpointScope, type Endpoint } from "../src/endpoints.ts";
 import { readOrigin } from "../src/origins.ts";
-import { listPages, newPage, selectPage, closePage } from "../src/shared-tools.ts";
+import { listPages, navigatePage, newPage, selectPage, closePage } from "../src/shared-tools.ts";
 import { claimPage } from "../src/leases-tools.ts";
 import type { Target } from "../src/types.ts";
 import { FakeCdpServer } from "./helpers/fake-cdp-server.ts";
@@ -297,7 +299,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("env set but not the MCP server (the CLI): still the visible path", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(false);
     await inEp(() => newPage(driver, { url: "https://a.test/" }));
     expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url: "https://a.test/", background: true }]);
@@ -305,7 +307,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("gate on: hidden createTarget, override on the owner session, hidden:true in the result", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const res = await inEp(() => newPage(driver, { url: "https://h.test/" }));
     expect(res).toEqual({ targetId: "HID2", url: "https://h.test/", hidden: true });
@@ -317,9 +319,69 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
     expect(override[0]!.params).toEqual({ width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
   });
 
+  for (const value of ["1", "true", "yes", "on"]) {
+    test(`CDP_HIDDEN_TABS=${value} opens an ordinary background tab, not a hidden one`, async () => {
+      arm();
+      process.env.CDP_HIDDEN_TABS = value;
+      markLongLivedProcess(true);
+      const res = await inEp(() => newPage(driver, { url: "https://a.test/" }));
+      expect(res).toEqual({ targetId: "VIS2", url: "https://a.test/" });
+      expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url: "https://a.test/", background: true }]);
+    });
+  }
+
+  // Issue #29: chrome://settings and chrome://bookmarks in a hidden target crash the browser.
+  for (const url of ["chrome://settings", "CHROME://Settings/privacy", " chrome://bookmarks", "chr\nome:settings", "view-source:chrome://settings", "View-Source: chrome://version", "vivaldi://settings", "vivaldi:bookmarks", "view-source:vivaldi://settings", "helium://settings"]) {
+    test(`new_page ${JSON.stringify(url)} is never hidden: it opens as a background tab`, async () => {
+      arm();
+      process.env.CDP_HIDDEN_TABS = "always";
+      markLongLivedProcess(true);
+      const res = await inEp(() => newPage(driver, { url }));
+      expect(res).toEqual({ targetId: "VIS2", url });
+      expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url, background: true }]);
+    });
+    test(`navigate_page refuses ${JSON.stringify(url)} in a hidden tab before the browser sees it`, async () => {
+      arm();
+      process.env.CDP_HIDDEN_TABS = "always";
+      markLongLivedProcess(true);
+      const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/" }));
+      const err = await inEp(() => navigatePage(driver, { target: targetId, url })).catch((e) => e);
+      expect((err as Error).message).toContain("cannot open in a hidden tab");
+      expect(fake.messagesFor(targetId).filter((m) => m.method === "Page.navigate")).toEqual([]);
+    });
+  }
+
+  test("navigate_page history back to a chrome:// entry in a hidden tab is refused", async () => {
+    arm();
+    process.env.CDP_HIDDEN_TABS = "always";
+    markLongLivedProcess(true);
+    const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/" }));
+    fake.handlers["Page.getNavigationHistory"] = () => ({ currentIndex: 1, entries: [{ id: 7, url: "chrome://settings/" }, { id: 8, url: "https://h.test/" }] });
+    const err = await inEp(() => navigatePage(driver, { target: targetId, history: "back" })).catch((e) => e);
+    expect((err as Error).message).toContain("cannot open in a hidden tab");
+    expect(fake.messagesFor(targetId).filter((m) => m.method === "Page.navigateToHistoryEntry")).toEqual([]);
+  });
+
+  test("another process's hidden tab (type other) is guarded too, and so is performance_trace navigateTo", async () => {
+    arm();
+    fake.targets.push({ id: "B".repeat(32), type: "other", title: "", url: "about:blank" });
+    const nav = await inEp(() => navigatePage(driver, { target: "B".repeat(32), url: "chrome://settings" })).catch((e) => e);
+    expect((nav as Error).message).toContain("cannot open in a hidden tab");
+    const trace = await inEp(() => performanceTrace({ target: "B".repeat(32), navigateTo: "chrome://settings", durationMs: 1 })).catch((e) => e);
+    expect((trace as Error).message).toContain("cannot open in a hidden tab");
+    expect(fake.messagesFor("B".repeat(32)).filter((m) => m.method === "Page.navigate")).toEqual([]);
+  });
+
+  test("an ordinary tab still navigates to chrome://, and a hidden one to other schemes", () => {
+    expect(() => assertUrlOpensIn({ type: "page" }, "chrome://settings")).not.toThrow();
+    for (const url of ["https://chrome.test/", "view-source:https://a.test/", "devtools://devtools/bundled/inspector.html", "about:blank", "data:text/html,chrome://settings"]) {
+      expect(() => assertUrlOpensIn({ type: "page", hidden: true }, url)).not.toThrow();
+    }
+  });
+
   test("focus:true under the gate keeps the visible foreground path", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     await inEp(() => newPage(driver, { url: "https://f.test/", focus: true }));
     expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url: "https://f.test/", background: false }]);
@@ -327,7 +389,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("claim_page opening a fresh tab under the gate reports hidden:true", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const res = await inEp(() => claimPage(driver, { url: "https://c.test/", label: "claimer" }));
     expect(res.opened).toBe(true);
@@ -336,7 +398,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("list_pages marks hidden tabs as pages with hidden:true, after the visible ones", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/" }));
     const pages = await inEp(() => driver.listPages());
@@ -353,7 +415,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("close_page on a hidden id closes it over the owner and forgets it", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/" }));
     const res = await inEp(() => closePage(driver, { target: targetId }));
@@ -364,7 +426,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("select_page focus:true on a hidden tab reveals it in a visible tab and moves its label", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/page", label: "revealer" }));
     const res = await inEp(() => selectPage(driver, { target: targetId, focus: true }));
@@ -384,7 +446,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("select_page focus:true on a hidden tab moves its lease and returns the new token", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const created = await inEp(() => newPage(driver, { url: "https://h.test/l", claim: true, label: "leaser" }));
     expect(created.lease).toBeString();
@@ -398,7 +460,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("activatePage on a visible tab is unchanged: Target.activateTarget, same id, no revealedFrom", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const info = await inEp(() => driver.activatePage("PAGE1"));
     expect(info).toEqual({ id: "PAGE1", url: "https://fake.test/", title: "Fake page" });
@@ -407,7 +469,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("owner loss: hidden ids become no-such-target, and the next new_page reconnects", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const { targetId } = await inEp(() => newPage(driver, { url: "https://h.test/" }));
     // A browser restart: every socket drops and the hidden target is gone with its owner.
@@ -430,7 +492,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("the cap refuses new_page with a clear error and opens nothing", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     process.env.CDP_HIDDEN_TABS_MAX = "1";
     markLongLivedProcess(true);
     const first = await inEp(() => newPage(driver, { url: "https://h.test/1" }));
@@ -443,7 +505,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
 
   test("dispose closes every hidden tab", async () => {
     arm();
-    process.env.CDP_HIDDEN_TABS = "1";
+    process.env.CDP_HIDDEN_TABS = "always";
     markLongLivedProcess(true);
     const a = await inEp(() => newPage(driver, { url: "https://h.test/1" }));
     const b = await inEp(() => newPage(driver, { url: "https://h.test/2" }));

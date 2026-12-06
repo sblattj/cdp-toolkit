@@ -1,5 +1,5 @@
 /**
- * Agent grid (#26), MCP path: a real stdio MCP server lane with CDP_HIDDEN_TABS=1 drives a hidden
+ * Agent grid (#26), MCP path: a real stdio MCP server lane with CDP_HIDDEN_TABS=always drives a hidden
  * tab while the watcher runs. Proves the record comes through runTool (tool name in the caption),
  * that another process's hidden tab (listed as type "other") still becomes a tile with frames, and
  * that the agent's own take_screenshot and screen recording still work on a tiled tab.
@@ -24,7 +24,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const port = 9400 + Math.floor(Math.random() * 400);
 const profile = mkdtempSync(join(tmpdir(), "agrid-mcp-profile-"));
 const artifacts = mkdtempSync(join(tmpdir(), "agrid-mcp-artifacts-"));
-const browser = spawn(CHROME, ["--headless=new", `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], { stdio: "ignore" });
+const browser = spawn(CHROME, ["--headless=new", "--use-mock-keychain", "--password-store=basic", `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], { stdio: "ignore" });
 
 let failed = 0;
 let total = 0;
@@ -65,7 +65,7 @@ try {
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-  Object.assign(env, { CDP_HIDDEN_TABS: "1", CDP_AGENT_LABEL: "mcp-lane", CDP_TOOL_PROFILE: "full" });
+  Object.assign(env, { CDP_HIDDEN_TABS: "always", CDP_AGENT_LABEL: "mcp-lane", CDP_TOOL_PROFILE: "full" });
   client = new Client({ name: "agent-grid-mcp-smoke", version: "0.0.0" });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL("../src/mcp.ts", import.meta.url))], env }));
 

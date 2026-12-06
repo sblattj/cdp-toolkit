@@ -1,9 +1,14 @@
 /**
- * Hidden tabs (CDP_HIDDEN_TABS=1, MCP server only): new_page without focus:true opens a
+ * Hidden tabs (CDP_HIDDEN_TABS=always, MCP server only): new_page without focus:true opens a
  * `Target.createTarget {background:true, hidden:true}` target that never becomes visible, so the
  * browser APP never comes to the front of the user's screen.
  *
- * WHY. Measured on Vivaldi (Chromium 156) by sampling `lsappinfo front` around raw CDP calls:
+ * NOT THE DEFAULT, AND NOT WHAT CDP_HIDDEN_TABS=1 MEANS ANY MORE. On Helium 0.22 (Chromium 158) a
+ * plain {background:true} tab already leaves both the front app and the active tab alone, so 1 (and
+ * true/yes/on) now opens those: a tab the user can see in the tab strip and close. `always` is for a
+ * browser that still comes forward on a background create, such as Vivaldi.
+ *
+ * WHY. Measured on Vivaldi (Chromium 156; again on 8.3) by sampling `lsappinfo front` around raw CDP calls:
  * createTarget with {background:true}, {background:true, focus:false}, {newWindow:true,
  * background:true} and a minimized new window all bring the browser app to the front for a
  * moment (keepFrontApp in ../frontApp.ts puts the user's app back AFTER that flash). Only
@@ -40,6 +45,14 @@
  * be driving (or holds a lease on) is the one thing list_pages' reap is also never allowed to do
  * without saying so. dispose() (the MCP server's shutdown) closes them all.
  *
+ * chrome:// PAGES NEVER GO IN A HIDDEN TAB (#29). chrome://settings and chrome://bookmarks in a
+ * hidden target crash the whole browser (SIGSEGV, Helium 0.22 / Chromium 158), through createTarget
+ * and Page.navigate alike, and so does view-source:chrome://settings. Vivaldi 8.3 (Chromium 156)
+ * crashes the same way, through vivaldi:// addresses too. Other chrome:// pages survived,
+ * but which ones do is up to the browser release, so the scheme is kept out as a whole: new_page
+ * opens it as an ordinary background tab, and a navigation inside a hidden tab is refused
+ * (assertUrlOpensIn). devtools:// and view-source: of a web page were fine and are not touched.
+ *
  * THIS MODULE IMPORTS NOTHING AT RUNTIME FROM ../client.ts: client.ts imports it (listTargets
  * calls markHiddenTargets), and the owner's connection factory is injected by ./driver.ts.
  */
@@ -54,11 +67,40 @@ export const FALLBACK_DEVICE_SCALE_FACTOR = 2;
 /** Bound on each owner-side command, so a wedged browser costs seconds, never a hang. */
 const OWNER_COMMAND_TIMEOUT_MS = 5_000;
 
-const TRUTHY = new Set(["1", "true", "yes", "on"]);
-
-/** CDP_HIDDEN_TABS is set to a truthy value. Read per call, so a test can flip it. */
+/** CDP_HIDDEN_TABS is `always`. 1/true/yes/on mean ordinary background tabs, the same as unset (see
+ *  the header). Read per call, so a test can flip it. */
 export function hiddenTabsRequested(): boolean {
-  return TRUTHY.has((process.env.CDP_HIDDEN_TABS ?? "").trim().toLowerCase());
+  return (process.env.CDP_HIDDEN_TABS ?? "").trim().toLowerCase() === "always";
+}
+
+/** chrome: plus the names Chromium browsers give the same pages. vivaldi: was seen to crash like
+ *  chrome:; the others are here because a needless match only costs a visible background tab. */
+const BROWSER_PAGE = /^(?:view-source:)*(?:chrome|vivaldi|helium|brave|edge|opera):/i;
+
+/** True for a URL that must not load in a hidden target: a browser page, or view-source: of one.
+ *  Control characters and spaces are dropped first, as the browser's own URL parser forgives them. */
+export function crashesHiddenTab(url: string): boolean {
+  return BROWSER_PAGE.test(url.replace(/[\u0000-\u0020]+/g, ""));
+}
+
+/** Thrown before a navigation that could crash the browser. `code` keeps it a typed page error. */
+export class HiddenTabUrlError extends Error {
+  readonly code = "page-error" as const;
+  constructor(url: string) {
+    super(
+      `${url.trim()} cannot open in a hidden tab: chrome:// pages there can crash the whole browser. ` +
+        `Open it with new_page instead, which uses an ordinary background tab for chrome:// pages.`,
+    );
+    this.name = "HiddenTabUrlError";
+  }
+}
+
+/**
+ * Refuse a chrome:// navigation inside a hidden tab. Type "other" counts as hidden because that is
+ * how the browser lists another process's hidden tab, which crashes the same way.
+ */
+export function assertUrlOpensIn(target: { type?: string; hidden?: boolean }, url: string): void {
+  if ((target.hidden === true || target.type === "other") && crashesHiddenTab(url)) throw new HiddenTabUrlError(url);
 }
 
 /** CDP_HIDDEN_TABS_MAX, else DEFAULT_HIDDEN_TABS_MAX. A non-positive or non-numeric value is ignored. */

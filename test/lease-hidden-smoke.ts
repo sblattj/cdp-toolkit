@@ -1,5 +1,5 @@
 /**
- * Two real MCP servers on one browser. The holder (CDP_HIDDEN_TABS=1) leases a hidden tab, a
+ * Two real MCP servers on one browser. The holder (CDP_HIDDEN_TABS=always) leases a hidden tab, a
  * visible tab and a tab that is then closed behind its back; the observer calls list_leases.
  * Run through lease-hidden-smoke.sh, which owns the throwaway browser and the scratch dirs.
  */
@@ -43,7 +43,7 @@ const typeOf = async (id: string) => (await targets()).find((t) => t.id === id)?
 for (const strict of [false, true]) {
   const tag = strict ? "strict" : "default";
   const mode: Record<string, string> = strict ? { CDP_REQUIRE_LEASE: "1" } : {};
-  const holder = await server("holder", { ...mode, CDP_HIDDEN_TABS: "1" });
+  const holder = await server("holder", { ...mode, CDP_HIDDEN_TABS: "always" });
   const observer = await server("observer", mode);
   try {
     const open = (label: string, focus = false) => holder.json("new_page", { url: `data:text/html,<title>${label}</title>`, claim: true, label, focus });

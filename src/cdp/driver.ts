@@ -10,7 +10,7 @@ import { openSession } from "./session.ts";
 import { keepFrontApp } from "../frontApp.ts";
 import type { Target, TargetSelector } from "../types.ts";
 import { chromeLeaseBackend, isLongLivedProcess, LeaseConflictError } from "../leases.ts";
-import { disposeHiddenTabs, existingHiddenTabOwner, hiddenTabOwner, hiddenTabsRequested, type HiddenTabOwner } from "./hiddenTabs.ts";
+import { assertUrlOpensIn, crashesHiddenTab, disposeHiddenTabs, existingHiddenTabOwner, hiddenTabOwner, hiddenTabsRequested, type HiddenTabOwner } from "./hiddenTabs.ts";
 import { disposePopupWatchers, popupWatcher } from "./popupWatch.ts";
 import { currentEndpoint } from "../endpoints.ts";
 import { BEACON_READ_EXPRESSION, BEACON_SOURCE, BeaconSessions, RENDERER_PROBE_EXPRESSION, RENDERER_PROBE_TIMEOUT_MS, sendInput } from "../activity.ts";
@@ -788,7 +788,7 @@ class CdpPageDriver implements PageDriver {
   /** Issue #12: the context tracker, created on first need, and the context this call is pinned to. */
   private tracker?: ContextTracker;
   private pinned?: ExecutionContextInfo;
-  constructor(private readonly conn: PageConnection, target: Target, readonly browser: BrowserDriver) {
+  constructor(private readonly conn: PageConnection, private readonly target: Target, readonly browser: BrowserDriver) {
     this.info = { id: target.id, url: target.url, title: target.title, type: target.type };
   }
   private async ensureDomain(name: string): Promise<void> {
@@ -889,6 +889,7 @@ class CdpPageDriver implements PageDriver {
   }
   async navigate(opts: NavigateOptions): Promise<NavigateResult> {
     const reload = opts.reload === true;
+    if (!reload && !opts.history && opts.url) assertUrlOpensIn(this.target, opts.url);
     try {
       await this.ensureDomain("Page");
     } catch (e) {
@@ -902,6 +903,7 @@ class CdpPageDriver implements PageDriver {
     // Resolved BEFORE the milestone waiters are armed: a refused traversal must throw without
     // leaving two armed waitFor timers behind holding the event loop open for timeoutMs.
     const entry = history ? await this.historyEntry(history) : undefined;
+    if (entry) assertUrlOpensIn(this.target, entry.url);
     const waitUntil = opts.waitUntil ?? "load";
     const milestoneMethod = waitUntil === "load" ? "Page.loadEventFired" : "Page.domContentEventFired";
     const milestone = this.conn.waitFor(milestoneMethod, undefined, opts.timeoutMs).then(() => waitUntil as NavigateResult["waitedFor"]).catch(() => undefined);
@@ -2045,7 +2047,7 @@ export async function createSettledTarget(
   }
 }
 /**
- * Hidden tabs are on: CDP_HIDDEN_TABS is set AND this is the long-lived MCP server. Under the
+ * Hidden tabs are on: CDP_HIDDEN_TABS=always AND this is the long-lived MCP server. Under the
  * one-shot CLI a hidden tab would die with the process that created it at exit, so the CLI keeps
  * the visible path whatever the env says, the same carve-out requireLease makes (../leases.ts).
  */
@@ -2082,9 +2084,10 @@ class CdpBrowserDriver implements BrowserDriver {
     return filtered.map((t) => ({ id: t.id, url: t.url, title: t.title, type: t.type, ...(t.hidden ? { hidden: true } : {}) }));
   }
   async newPage(url?: string, opts?: { focus?: boolean }): Promise<PageInfo> {
-    // CDP_HIDDEN_TABS (MCP server only): a hidden target on the held owner connection, which
-    // never brings the browser app forward. focus:true keeps the visible path below.
-    if (opts?.focus !== true && hiddenTabsEnabled()) {
+    // CDP_HIDDEN_TABS=always (MCP server only): a hidden target on the held owner connection, which
+    // never brings the browser app forward. focus:true keeps the visible path below, and so does a
+    // chrome:// page, which can crash the browser in a hidden target (#29).
+    if (opts?.focus !== true && hiddenTabsEnabled() && !crashesHiddenTab(url ?? "")) {
       const id = await currentHiddenOwner().create(url ?? "about:blank");
       return { id, url: url ?? "about:blank", title: "", hidden: true };
     }

@@ -37,6 +37,7 @@
 import type { Target, TargetSelector } from "../types.ts";
 import type { PageConnection } from "../client.ts";
 import { CdpError, openPage } from "../client.ts";
+import { assertUrlOpensIn } from "../cdp/hiddenTabs.ts";
 import { mkdir, readFile, writeFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -279,6 +280,7 @@ export async function performanceTrace(
   bufferTraceData(conn, events);
 
   try {
+    if (args.navigateTo) assertUrlOpensIn(target, args.navigateTo);
     await conn.send("Page.enable");
     await beginTrace(conn, categories);
 

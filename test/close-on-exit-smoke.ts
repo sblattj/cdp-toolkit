@@ -49,10 +49,10 @@ const baseEnv: Record<string, string> = {
   ...Object.fromEntries(extraEnv),
 };
 
-/** CDP_HIDDEN_TABS=1: background agent tabs are Chrome hidden targets, which open NO popup at all
+/** CDP_HIDDEN_TABS=always: background agent tabs are Chrome hidden targets, which open NO popup at all
  *  (measured on Chrome 158: window.open returns a window but no target is created, and a clicked
  *  target=_blank link creates nothing). So W and XW are checked as "never appeared" there. */
-const HIDDEN = ["1", "true", "yes", "on"].includes((Object.fromEntries(extraEnv).CDP_HIDDEN_TABS ?? "").toLowerCase());
+const HIDDEN = (Object.fromEntries(extraEnv).CDP_HIDDEN_TABS ?? "").trim().toLowerCase() === "always";
 
 let failures = 0;
 const check = (ok: boolean, msg: string) => {
