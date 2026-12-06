@@ -113,7 +113,7 @@ describe("helper extension identity", () => {
 
 /* ================= helper service worker, against a fake chrome ================= */
 
-interface FakeTab { id: number; windowId: number; index: number; url: string; title: string; groupId: number }
+interface FakeTab { id: number; windowId: number; index: number; url: string; title: string; groupId: number; pinned?: boolean; active?: boolean }
 interface FakeGroup { id: number; windowId: number; title: string; color: string; collapsed: boolean }
 
 /** A tiny in-memory model of chrome.tabs / chrome.tabGroups / chrome.debugger with Chrome's real
@@ -190,7 +190,7 @@ function fakeChrome(tabs: FakeTab[], groups: FakeGroup[] = [], lastFocused = 1) 
 }
 
 /** Load HELPER_SW_SOURCE the way the service worker does, against a fake chrome. */
-function loadHelper(chrome: unknown): { list: Function; group: Function; ungroup: Function; version: string } {
+function loadHelper(chrome: unknown): { list: Function; group: Function; ungroup: Function; assign: Function; version: string } {
   const self: Record<string, unknown> = {};
   new Function("self", "chrome", HELPER_SW_SOURCE)(self, chrome);
   return self.cdpToolkitTabGroups as never;
@@ -210,7 +210,7 @@ describe("helper: list", () => {
     expect(w1.tabCount).toBe(2);
     expect(w1.ungrouped).toBe(1);
     expect(w1.groups).toEqual([
-      { groupId: 50, title: "Work", color: "blue", collapsed: false, tabs: [{ tabId: 1, targetId: "T1", index: 0, url: "https://a.test/", title: "t1" }] },
+      { groupId: 50, title: "Work", color: "blue", collapsed: false, tabs: [{ tabId: 1, targetId: "T1", index: 0, url: "https://a.test/", title: "t1", pinned: false }] },
     ]);
     expect(r.groupCount).toBe(2);
   });
@@ -219,7 +219,7 @@ describe("helper: list", () => {
     const h = loadHelper(f.chrome);
     expect((await h.list({})).windows[0].ungroupedTabs).toBeUndefined();
     const r = await h.list({ includeUngrouped: true });
-    expect(r.windows[0].ungroupedTabs).toEqual([{ tabId: 2, targetId: "T2", index: 1, url: "https://b.test/", title: "t2" }]);
+    expect(r.windows[0].ungroupedTabs).toEqual([{ tabId: 2, targetId: "T2", index: 1, url: "https://b.test/", title: "t2", pinned: false }]);
   });
   test("windowId narrows to one window", async () => {
     const f = fakeChrome([tab(1, 1, 0, "https://a.test/"), tab(3, 2, 0, "https://c.test/")]);
@@ -283,6 +283,75 @@ describe("helper: group", () => {
     f.chrome.tabGroups.get = async (id: number) => ({ id, windowId: -1, title: "", color: "grey", collapsed: true });
     f.chrome.tabGroups.update = async (id: number) => ({ id, windowId: -1, title: "", color: "grey", collapsed: true });
     await expect(loadHelper(f.chrome).group({ tabIds: [1], title: "X" })).rejects.toThrow(/does not support Chrome tab groups/);
+  });
+});
+
+describe("helper: assign (automatic grouping, #30)", () => {
+  const grp = (id: number, title: string, windowId = 1, collapsed = false): FakeGroup => ({ id, windowId, title, color: "grey", collapsed });
+  const titleOf = (f: ReturnType<typeof fakeChrome>, id: number) => f.groups.find((g) => g.id === f.tabs.find((t) => t.id === id)!.groupId)?.title;
+
+  test("list rows say whether a tab is pinned", async () => {
+    const f = fakeChrome([{ ...tab(1, 1, 0, "https://a.test/"), pinned: true }]);
+    expect((await loadHelper(f.chrome).list({ includeUngrouped: true })).windows[0].ungroupedTabs[0].pinned).toBe(true);
+  });
+  test("two tabs assigned at once share one new group", async () => {
+    const f = fakeChrome([tab(1, 1, 0, "a"), tab(2, 1, 1, "b")]);
+    const h = loadHelper(f.chrome);
+    const r = await Promise.all([h.assign({ targetId: "T1", title: "lane" }), h.assign({ targetId: "T2", title: "lane" })]);
+    expect(r).toEqual([{ joined: true }, { joined: true }]);
+    expect(f.groups.map((g) => g.title)).toEqual(["lane"]);
+  });
+  test("groups in the tab's own window, never moving it to a same-named group elsewhere", async () => {
+    const f = fakeChrome([tab(1, 1, 0, "a", 50), tab(2, 2, 0, "b")], [grp(50, "lane", 1)]);
+    await loadHelper(f.chrome).assign({ targetId: "T2", title: "lane" });
+    expect(f.tabs.find((t) => t.id === 2)!.windowId).toBe(2);
+    expect(titleOf(f, 2)).toBe("lane");
+    expect(f.groups).toHaveLength(2);
+  });
+  test("moves a tab only from the group it was put in", async () => {
+    const f = fakeChrome([tab(1, 1, 0, "a", 50), tab(2, 1, 1, "b", 51), tab(3, 1, 2, "c")], [grp(50, "lane"), grp(51, "Mine")]);
+    const h = loadHelper(f.chrome);
+    expect((await h.assign({ targetId: "T1", title: "person", from: "lane" })).joined).toBe(true);
+    expect((await h.assign({ targetId: "T2", title: "person", from: "lane" })).joined).toBe(false); // in the person's own group
+    expect((await h.assign({ targetId: "T3", title: "person", from: "lane" })).joined).toBe(false); // dragged out
+    expect([titleOf(f, 1), titleOf(f, 2), titleOf(f, 3)]).toEqual(["person", "Mine", undefined]);
+  });
+  test("leaves a pinned tab alone", async () => {
+    const f = fakeChrome([{ ...tab(1, 1, 0, "a"), pinned: true }]);
+    expect((await loadHelper(f.chrome).assign({ targetId: "T1", title: "lane" })).joined).toBe(false);
+    expect(f.calls).toEqual([]);
+  });
+  test("a popup joins only while its opener is in the group", async () => {
+    const f = fakeChrome([tab(1, 1, 0, "in", 50), tab(2, 1, 1, "out"), tab(3, 1, 2, "p"), tab(4, 1, 3, "q")], [grp(50, "lane")]);
+    const h = loadHelper(f.chrome);
+    expect((await h.assign({ targetId: "T3", title: "lane", opener: "T1" })).joined).toBe(true);
+    expect(await h.assign({ targetId: "T4", title: "lane", opener: "T2" })).toMatchObject({ joined: false, openerOut: true });
+    f.tabs.find((t) => t.id === 4)!.groupId = 50; // the browser put it beside the active tab, in the group
+    expect(await h.assign({ targetId: "T4", title: "lane", opener: "T2" })).toMatchObject({ joined: false, openerOut: true });
+    f.tabs.find((t) => t.id === 4)!.groupId = -1;
+    expect(await h.assign({ targetId: "T4", title: "lane", opener: "T9" })).toEqual({ joined: false, why: "opener gone" });
+  });
+  test("an unnamed group is taken over only on a retry, and only when nothing else is in it", async () => {
+    const alone = fakeChrome([tab(1, 1, 0, "a", 50)], [grp(50, "")]);
+    expect((await loadHelper(alone.chrome).assign({ targetId: "T1", title: "lane" })).joined).toBe(false);
+    expect((await loadHelper(alone.chrome).assign({ targetId: "T1", title: "lane", resume: true })).joined).toBe(true);
+    const shared = fakeChrome([tab(1, 1, 0, "a", 50), tab(2, 1, 1, "b", 50)], [grp(50, "")]);
+    expect((await loadHelper(shared.chrome).assign({ targetId: "T1", title: "lane", resume: true })).joined).toBe(false);
+  });
+  test("expands a collapsed group only for the tab being looked at", async () => {
+    for (const active of [true, false]) {
+      const f = fakeChrome([tab(1, 1, 0, "a", 50), { ...tab(2, 1, 1, "b"), active }], [grp(50, "lane", 1, true)]);
+      await loadHelper(f.chrome).assign({ targetId: "T2", title: "lane" });
+      expect(f.groups[0]!.collapsed).toBe(!active);
+    }
+  });
+  test("a browser that groups nothing is an error, and the next tab still gets its turn", async () => {
+    const f = fakeChrome([tab(1, 1, 0, "a")]);
+    f.chrome.tabs.group = async () => 777;
+    f.chrome.tabGroups.update = async (id: number) => ({ id, windowId: -1, title: "", color: "grey", collapsed: true });
+    const h = loadHelper(f.chrome);
+    await expect(h.assign({ targetId: "T1", title: "lane" })).rejects.toThrow(/does not support Chrome tab groups/);
+    expect(await h.assign({ targetId: "NOPE", title: "lane" })).toEqual({ joined: false, why: "no such tab" });
   });
 });
 

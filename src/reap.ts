@@ -33,6 +33,7 @@ import type { BrowserDriver } from "./driver.ts";
 import { currentEndpoint } from "./endpoints.ts";
 import { listLeases, releaseLeaseFor, type LeaseBackend, type LeaseSummary } from "./leases.ts";
 import { originIndex, type OriginSummary } from "./origins.ts";
+import { tabsMovedOut } from "./tabGrouping.ts";
 
 export interface ReapedTab {
   targetId: string;
@@ -91,6 +92,10 @@ export interface ReapInput {
  *     never reaped: that is exactly what new_page produces for a user who never
  *     touches leases, and closing those would be a data-loss bug rather than a
  *     cleanup. Only a tab that was claimed and then abandoned qualifies.
+ *  6. its record says kept:false. kept:true is a tab opened or shown for the
+ *     person, or released open; no `kept` is a record from before 3.13.0, which
+ *     cannot say, so its tab stays open. reapStaleAgentTabs also drops the candidates the
+ *     person dragged out of their tab group, which takes a browser call.
  */
 export function staleAgentTabs(input: ReapInput): ReapedTab[] {
   const live = new Set(input.livePageIds);
@@ -103,6 +108,7 @@ export function staleAgentTabs(input: ReapInput): ReapedTab[] {
     if (!live.has(row.targetId)) continue;
     const origin = input.origins.get(row.targetId);
     if (origin === undefined || origin.unreadable !== undefined) continue;
+    if (origin.kept !== false) continue;
     out.push({ targetId: row.targetId, label: row.label, reason: row.stale });
   }
   return out;
@@ -168,8 +174,10 @@ export async function reapStaleAgentTabs(driver: BrowserDriver, backend: LeaseBa
     listLeases({ now, liveIds: livePageIds, liveBackend: backend }).catch(() => [] as LeaseSummary[]),
   ]);
   const candidates = staleAgentTabs({ backend, livePageIds, origins, leases, now, reapGraceMs: reapGraceMs() });
+  const movedOut = await tabsMovedOut(candidates.flatMap((c) => origins.get(c.targetId) ?? []));
   const closed: ReapedTab[] = [];
   for (const c of candidates) {
+    if (movedOut.has(c.targetId)) continue;
     const res = await driver.closePage(c.targetId).catch(() => ({ success: false }));
     if (res.success !== true) continue;
     await releaseLeaseFor(backend, c.targetId);

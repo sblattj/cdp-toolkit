@@ -95,6 +95,7 @@
     "browser-ws:wedge": "bun run ./test/browser-ws-wedge.ts",
     "gateway:smoke": "bun run ./test/gateway-smoke.ts",
     "tab-groups:smoke": "bun run ./test/tab-groups-smoke.ts",
+    "tab-grouping:smoke": "bun run ./test/tab-grouping-smoke.ts",
     "close-on-exit:smoke": "bun run ./test/close-on-exit-smoke.ts",
     "discarded:smoke": "bash ./test/discarded-tab-smoke.sh"
   },

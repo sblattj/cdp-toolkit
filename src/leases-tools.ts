@@ -5,7 +5,7 @@
  */
 import { beaconSupported, contentionWarning, installBeacon, readHumanActiveMs } from "./activity.ts";
 import type { BrowserDriver } from "./driver.ts";
-import { newTrackedPage, readOrigin } from "./origins.ts";
+import { markKept, newTrackedPage, readOrigin } from "./origins.ts";
 import { forgetOwnedTab } from "./ownedTabs.ts";
 import { reapAllowed, reapStaleAgentTabs, type ReapedTab } from "./reap.ts";
 import { pickPage, resolvePage } from "./shared-tools.ts";
@@ -15,6 +15,7 @@ import {
   defaultLabel,
   leaseTtlMs,
   listLeases,
+  readLease,
   releaseLease,
   releaseLeaseFor,
   requireLease,
@@ -241,6 +242,9 @@ export async function releasePage(
     // nothing to close. Idempotent rather than throwing, as in 1.4.0.
     if (!parts) return { released: false, closed: false };
     targetId = parts.targetId;
+    // Before the release, so a kill in between cannot leave a wanted tab marked as a leftover. Only
+    // for the lease's real holder: a spent token must not mark a tab someone else now drives.
+    if (args.close === false && (await readLease(parts.backend, targetId))?.nonce === parts.nonce) await markKept(parts.backend, targetId, "released");
     released = (await releaseLease(args.lease as LeaseToken)).released;
   } else {
     // resolvePage runs assertLeaseOk, which IS the authorization: a tab held by
@@ -248,6 +252,7 @@ export async function releasePage(
     // acquired first, so the caller holds it by the time we release it.
     const page = await resolvePage(driver, args.target);
     targetId = page.id;
+    if (args.close === false && (await readLease(backend, targetId))) await markKept(backend, targetId, "released");
     released = (await releaseLeaseFor(backend, targetId)).released;
   }
 

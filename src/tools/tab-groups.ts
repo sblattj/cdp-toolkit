@@ -42,6 +42,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CdpError, listTargets, openBrowser, withPage } from "../client.ts";
+import { currentEndpoint } from "../endpoints.ts";
 
 /** Artifact root, captured at import like every other module here (screencast, heap, ...). */
 const ARTIFACT_DIR = process.env.CDP_ARTIFACT_DIR ?? "/tmp/cdp-toolkit";
@@ -61,7 +62,7 @@ const HELPER_KEY =
 export const HELPER_MANIFEST = {
   manifest_version: 3,
   name: "cdp-toolkit tab groups",
-  description: "Helper installed by cdp-toolkit's tab-group tools (list_tab_groups, group_tabs, ungroup_tabs). No UI, no state.",
+  description: "Helper installed by cdp-toolkit for its tab-group tools and automatic tab groups (CDP_TAB_GROUPS). No UI, no state.",
   version: "1.0.0",
   key: HELPER_KEY,
   permissions: ["tabs", "tabGroups", "debugger"],
@@ -87,6 +88,7 @@ export const HELPER_EXTENSION_ID = extensionIdFromKey(HELPER_KEY);
  */
 const HELPER_SW_BODY = String.raw`
 const NONE = -1;
+const UNSUPPORTED = "this browser does not support Chrome tab groups";
 
 async function targetIdsByTab() {
   const m = new Map();
@@ -101,7 +103,7 @@ async function targetIdsByTab() {
 }
 
 function row(t, m) {
-  return { tabId: t.id, targetId: m.get(t.id), index: t.index, url: t.url || t.pendingUrl || "", title: t.title || "" };
+  return { tabId: t.id, targetId: m.get(t.id), index: t.index, url: t.url || t.pendingUrl || "", title: t.title || "", pinned: !!t.pinned };
 }
 
 const byPlace = (a, b) => a.windowId - b.windowId || a.index - b.index;
@@ -215,7 +217,59 @@ async function ungroup(args) {
   };
 }
 
-self.cdpToolkitTabGroups = { version: VERSION, list, group, ungroup };
+async function groupTitleOf(t) {
+  if (t.groupId === NONE || t.groupId === undefined) return null;
+  return (await chrome.tabGroups.get(t.groupId)).title || "";
+}
+
+// Put ONE tab in the group called args.title in the tab's own window, creating the group if needed.
+// It only takes a tab from where the toolkit left it: ungrouped when args.from is absent, else in the
+// group titled args.from. Anything else means the person moved it, and it stays put.
+async function assignNow(args) {
+  const byTarget = new Map([...(await targetIdsByTab())].map(([tabId, targetId]) => [targetId, tabId]));
+  const id = byTarget.get(args.targetId);
+  if (id === undefined) return { joined: false, why: "no such tab" };
+  const t = await chrome.tabs.get(id);
+  const current = await groupTitleOf(t);
+  const oid = args.opener === undefined ? undefined : byTarget.get(args.opener);
+  // A popup follows its opener: if the person moved the opener, what it opens is theirs too. Checked
+  // even for a popup already in the group, because the browser inserts a popup beside the ACTIVE tab,
+  // and that puts it in the active tab's group whatever its opener is in.
+  if (oid !== undefined && (await groupTitleOf(await chrome.tabs.get(oid))) !== args.title) return { joined: false, why: "opener not in the group", openerOut: true };
+  if (current === args.title) return { joined: true };
+  if (args.opener !== undefined && oid === undefined) return { joined: false, why: "opener gone" };
+  if (t.pinned) return { joined: false, why: "pinned" };
+  if (current === null) {
+    if (args.from !== undefined) return { joined: false, why: "moved by the person" };
+  } else if (current !== args.from) {
+    // A retry after the worker died between making a group and naming it: ours if nothing else is in it.
+    const alone = (await chrome.tabs.query({ windowId: t.windowId })).filter((x) => x.groupId === t.groupId).length === 1;
+    if (!(args.resume && current === "" && alone)) return { joined: false, why: "in another group" };
+  }
+  const g = (await chrome.tabGroups.query({ windowId: t.windowId })).filter((x) => x.title === args.title).sort((a, b) => a.id - b.id)[0];
+  if (g) {
+    // The tab the person is looking at must not vanish into a collapsed group.
+    if (t.active && g.collapsed) await chrome.tabGroups.update(g.id, { collapsed: false });
+    await chrome.tabs.group({ tabIds: [id], groupId: g.id });
+  } else {
+    const gid = await chrome.tabs.group({ tabIds: [id], createProperties: { windowId: t.windowId } });
+    await chrome.tabGroups.update(gid, { title: args.title });
+  }
+  const after = await chrome.tabs.get(id);
+  if (after.groupId === NONE || after.groupId === undefined) throw new Error(UNSUPPORTED);
+  return { joined: (await groupTitleOf(after)) === args.title };
+}
+
+// One at a time. Every server driving this browser shares this worker, so two of them opening tabs
+// for one title at once find or create the same group instead of making two.
+let assigning = Promise.resolve();
+function assign(args) {
+  const run = assigning.then(() => assignNow(args));
+  assigning = run.catch(() => undefined);
+  return run;
+}
+
+self.cdpToolkitTabGroups = { version: VERSION, list, group, ungroup, assign };
 `;
 
 /**
@@ -363,7 +417,20 @@ async function currentHelperWorker(): Promise<string | undefined> {
   return v === HELPER_VERSION ? w.id : undefined;
 }
 
-async function ensureHelper(): Promise<string> {
+/** One install at a time per browser: a second loadUnpacked restarts the worker under the first call. */
+const installing = new Map<string, Promise<string>>();
+
+function ensureHelper(): Promise<string> {
+  const key = currentEndpoint().name;
+  let p = installing.get(key);
+  if (!p) {
+    p = installHelper().finally(() => installing.delete(key));
+    installing.set(key, p);
+  }
+  return p;
+}
+
+async function installHelper(): Promise<string> {
   const existing = await currentHelperWorker();
   if (existing) return existing;
   await writeHelper();
@@ -391,14 +458,14 @@ async function ensureHelper(): Promise<string> {
   throw new CdpError(`the tab-groups helper extension installed but its service worker did not start within ${WORKER_WAIT_MS} ms`);
 }
 
-async function callHelper<T>(op: "list" | "group" | "ungroup", args: object): Promise<T> {
+async function callHelper<T>(op: "list" | "group" | "ungroup" | "assign", args: object): Promise<T> {
   const id = await ensureHelper();
   return (await evalIn(id, `self.cdpToolkitTabGroups.${op}(${JSON.stringify(args)})`)) as T;
 }
 
 /* ---------------------------------- tools ---------------------------------- */
 
-export interface TabRow { tabId: number; targetId?: string; index: number; url: string; title: string }
+export interface TabRow { tabId: number; targetId?: string; index: number; url: string; title: string; pinned: boolean }
 export interface TabGroupRow { groupId: number; title: string; color: TabGroupColor; collapsed: boolean; tabs: TabRow[] }
 export interface ListTabGroupsResult {
   windows: Array<{ windowId: number; tabCount: number; ungrouped: number; groups: TabGroupRow[]; ungroupedTabs?: TabRow[] }>;
@@ -432,4 +499,35 @@ export async function groupTabs(args: GroupTabsArgs = {}): Promise<GroupTabsResu
 export async function ungroupTabs(args: UngroupTabsArgs = {}): Promise<UngroupTabsResult> {
   validateUngroupTabsArgs(args);
   return callHelper("ungroup", args);
+}
+
+export interface AssignTabGroupArgs {
+  targetId: string;
+  title: string;
+  /** Title of the group the toolkit put it in before. Absent: it must be in no group. */
+  from?: string;
+  /** Target id of the tab that opened this one: join only if that tab is in the group. */
+  opener?: string;
+  /** A retry: an unnamed group holding only this tab was made by the attempt that died. */
+  resume?: boolean;
+}
+
+export interface AssignTabGroupResult {
+  joined: boolean;
+  why?: string;
+  /** The opener is open but not in the group this tab was meant for. */
+  openerOut?: true;
+  /** This browser cannot run the helper, or has no Chrome tab groups: retrying at once will not help. */
+  unsupported?: true;
+}
+
+/** Not a tool: the automatic grouping in ../tabGrouping.ts. Places one tab by group title. */
+export async function assignTabGroup(args: AssignTabGroupArgs): Promise<AssignTabGroupResult> {
+  try {
+    return await callHelper("assign", args);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    if (/does not support Chrome tab groups|could not install their helper/.test(why)) return { joined: false, why, unsupported: true };
+    throw e;
+  }
 }

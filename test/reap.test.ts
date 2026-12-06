@@ -27,7 +27,7 @@ describe("staleAgentTabs", () => {
   // change to the default cannot silently change what these fixtures mean.
   const GRACE = 2_700_000;
   const origin = (id: string): [string, OriginSummary] =>
-    [id, { backend: "chrome", targetId: id, label: "agent-x", pid: 4242, createdAt: 1 }];
+    [id, { backend: "chrome", targetId: id, label: "agent-x", pid: 4242, createdAt: 1, kept: false }];
   const lease = (id: string, stale: LeaseSummary["stale"], over: Partial<LeaseSummary> = {}): LeaseSummary => ({
     backend: "chrome", targetId: id, label: "agent-x", pid: 4242, createdAt: 1,
     lastUsedAt: 1, ttlMs: 900_000, pidAlive: false, stale, ...over,
@@ -50,6 +50,11 @@ describe("staleAgentTabs", () => {
   test("reaps an agent tab whose owner died", () => {
     expect(run([lease("T1", "dead-pid")], [origin("T1")], ["T1"]))
       .toEqual([{ targetId: "T1", label: "agent-x", reason: "dead-pid" }]);
+  });
+
+  test("a record with no kept (from before 3.13.0) is never reaped", () => {
+    const [id, { kept: _kept, ...old }] = origin("OLD");
+    expect(run([lease("OLD", "dead-pid")], [[id, old]], ["OLD"])).toEqual([]);
   });
 
   test("dead-pid is reaped immediately, ignoring grace entirely", () => {

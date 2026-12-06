@@ -17,7 +17,10 @@
  *   3. its origin record (origins.ts) is present and readable, i.e. list_pages shows origin
  *      'agent'. A tab of 'unknown' origin is never closed, whatever the registry says;
  *   4. no OTHER process holds a lease on it, and its lease row (if any) is readable;
- *   5. it is still open.
+ *   5. it is still open;
+ *   6. its origin record does not say it was kept on purpose (another server may have shown it to
+ *      the person), and it is still in the tab group recorded for it, if any (./tabGrouping.ts):
+ *      one the person dragged out is theirs.
  * Another process's agent tab is never in this registry, so it is never considered.
  *
  * WHY A PROCESS-MEMORY REGISTRY AND NOT THE ON-DISK ORIGIN LEDGER. The ledger says "some agent
@@ -53,10 +56,13 @@ import type { BrowserDriver } from "./driver.ts";
 import { currentEndpoint, withEndpointScope, type Endpoint } from "./endpoints.ts";
 import { isLongLivedProcess, listLeases, releaseLeaseFor, type LeaseBackend, type LeaseSummary } from "./leases.ts";
 import { originIndex, recordOrigin, type OriginSummary } from "./origins.ts";
+import { groupingSettled, scheduleGrouping, tabsMovedOut } from "./tabGrouping.ts";
 
 export const DEFAULT_MAX_AGENT_TABS = 20;
 /** Whole-shutdown budget for closing tabs, so a wedged browser cannot hold the process open. */
 export const DEFAULT_CLOSE_ON_EXIT_TIMEOUT_MS = 5_000;
+/** How long an exit waits for tabs still joining their group. */
+const GROUPING_EXIT_WAIT_MS = 1_000;
 
 const FALSY = new Set(["0", "false", "no", "off"]);
 
@@ -166,8 +172,12 @@ export function adoptPopup(backend: LeaseBackend, childId: string, openerId: str
     ...(opener.label !== undefined ? { label: opener.label } : {}),
     openedBy: openerId,
   });
+  const keptWithOpener = opener.keepOnExit;
   const write = (async () => {
-    const run = () => recordOrigin(backend, childId, { label: opener.label });
+    const run = async () => {
+      await recordOrigin(backend, childId, { label: opener.label, ...(keptWithOpener ? { keptWhy: "shown" as const } : {}) });
+      scheduleGrouping(backend, childId, { opener: openerId });
+    };
     await (opener.endpoint ? withEndpointScope(opener.endpoint, run) : run());
   })()
     .catch(() => undefined)
@@ -303,23 +313,28 @@ function inFlight(slot: AgentTabSlot): AgentTabSlot {
 
 /* ------------------------------ exit selection (pure) ------------------------------ */
 
-export type ExitSkipReason = "for-human" | "gone" | "unknown-origin" | "held-by-other" | "lease-unreadable";
+export type ExitSkipReason = "for-human" | "gone" | "unknown-origin" | "moved-out" | "held-by-other" | "lease-unreadable";
 
 export interface ExitInput {
   owned: readonly OwnedTab[];
   livePageIds: readonly string[];
   origins: ReadonlyMap<string, OriginSummary>;
   leases: readonly LeaseSummary[];
+  /** Tabs no longer in the group recorded for them (tabsMovedOut). */
+  movedOut?: ReadonlySet<string>;
   /** This process's pid: a lease row with any other pid is someone else's. */
   pid: number;
 }
 
-/** Why `tab` may or may not be closed at exit. PURE: see the header for the five conditions. */
+/** Why `tab` may or may not be closed at exit. PURE: see the header for the conditions. */
 export function exitVerdict(tab: OwnedTab, input: ExitInput, live = new Set(input.livePageIds)): "close" | ExitSkipReason {
   if (tab.keepOnExit) return "for-human";
   if (!live.has(tab.targetId)) return "gone";
   const origin = input.origins.get(tab.targetId);
   if (origin === undefined || origin.unreadable !== undefined) return "unknown-origin";
+  if (origin.kept === true) return "for-human";
+  if (origin.kept === undefined) return "unknown-origin";
+  if (input.movedOut?.has(tab.targetId)) return "moved-out";
   for (const row of input.leases) {
     if (row.backend !== tab.backend || row.targetId !== tab.targetId) continue;
     if (row.unreadable !== undefined) return "lease-unreadable";
@@ -353,6 +368,7 @@ export async function closeOwnedTabs(driver: BrowserDriver, opts: { timeoutMs?: 
   const result: CloseOwnedResult = { closed: [], kept: [], skipped: [] };
   // A popup adopted just now must have its origin record on disk before exitVerdict reads it.
   await popupsSettled();
+  await groupingSettled(GROUPING_EXIT_WAIT_MS);
   const tabs = [...owned.values()];
   resetOwnedTabs();
   if (!closeOnExitEnabled() || tabs.length === 0) return result;
@@ -382,12 +398,14 @@ export async function closeOwnedTabs(driver: BrowserDriver, opts: { timeoutMs?: 
           originIndex(backend, undefined),
           listLeases({ liveIds: livePageIds, liveBackend: backend }),
         ]);
-        const input: ExitInput = { owned: group, livePageIds, origins, leases, pid: process.pid };
+        const movedOut = await tabsMovedOut(group.flatMap((t) => origins.get(t.targetId) ?? []));
+        const input: ExitInput = { owned: group, livePageIds, origins, leases, movedOut, pid: process.pid };
         await Promise.all(
           group.map(async (t) => {
             const v = exitVerdict(t, input);
             if (v === "gone" || v === "for-human") {
               pending.delete(t.targetId);
+              if (v === "for-human") result.kept.push(t.targetId);
               return;
             }
             if (v !== "close") {

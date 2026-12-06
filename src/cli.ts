@@ -29,6 +29,7 @@ import { resolveBackend, stripBrowserFlag, stripConnectFlag, startFirefoxSession
 import { toolAvailability } from "./capabilities.ts";
 import { FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, withLeaseScope } from "./leases.ts";
+import { groupingSettled } from "./tabGrouping.ts";
 import { withToolName } from "./agent-grid/activity.ts";
 import { ENDPOINTS_FIREFOX_MESSAGE, stripEndpointArgs, usesEndpointArgs, withEndpointScope } from "./endpoints.ts";
 import { MANIFEST } from "./manifest.ts";
@@ -394,6 +395,9 @@ async function main(): Promise<number> {
   }));
 }
 
+/** How long a CLI call may outlive its output to finish grouping the tab it opened. */
+const GROUPING_EXIT_WAIT_MS = 3_000;
+
 /** Callbacks of every write made through emit(), awaited by exitAfterFlush before it exits. */
 const pendingWrites: Promise<void>[] = [];
 
@@ -424,6 +428,8 @@ export async function exitAfterFlush(code: number): Promise<never> {
   const streams = [process.stdout, process.stderr];
   for (const stream of streams) stream.on("error", () => process.exit(code));
   await Promise.all(pendingWrites);
+  // The result is already printed; a tab this call opened may still be joining its group (CDP_TAB_GROUPS).
+  await groupingSettled(GROUPING_EXIT_WAIT_MS);
   await Promise.all(streams.map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
   process.exit(code);
 }

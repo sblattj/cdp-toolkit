@@ -47,8 +47,9 @@ import {
   type LeaseBackend, type LeaseStaleReason, type LeaseToken,
 } from "./leases.ts";
 import { installBeacon, probeRendererActivity, rendererProbeSupported } from "./activity.ts";
-import { newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
+import { markKept, newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
 import { forgetOwnedTab, markShownToHuman, moveOwnedTab } from "./ownedTabs.ts";
+import { scheduleGrouping } from "./tabGrouping.ts";
 import { isWorkerSelector, WORKER_SELECTOR_PAGE_ONLY_MESSAGE, WORKER_SELECTOR_UNSUPPORTED_MESSAGE } from "./workers.ts";
 import { FRAME_SELECTOR_PAGE_ONLY_MESSAGE, FRAME_SELECTOR_UNSUPPORTED_MESSAGE, isFrameSelector } from "./frames.ts";
 import { reapAllowed, reapStaleAgentTabs, type ReapedTab } from "./reap.ts";
@@ -559,16 +560,20 @@ export async function selectPage(
     await writeSelectedFile(p.id);
     return { selected: p.id, focused: false, ...(args.focus === true ? { focusDenied: true as const } : {}) };
   }
+  // On disk before the person sees it: see markKept.
+  await markKept(backendOf(driver), p.id, "shown");
   const shown = await driver.activatePage(p.id);
   if (shown.revealedFrom === undefined || shown.id === p.id) {
     // Raised in front of the human: it now survives this server's exit (src/ownedTabs.ts).
     markShownToHuman(backendOf(driver), shown.id);
+    scheduleGrouping(backendOf(driver), shown.id);
     await writeSelectedFile(shown.id);
     return { selected: shown.id, focused: true };
   }
   const moved = await moveRevealedTab(backendOf(driver), shown.revealedFrom, shown.id);
   // The visible replacement is in front of the human, so it is kept on exit like a focus:true tab.
   moveOwnedTab(backendOf(driver), shown.revealedFrom, shown.id);
+  scheduleGrouping(backendOf(driver), shown.id);
   await writeSelectedFile(shown.id);
   return { selected: shown.id, focused: true, revealedFrom: shown.revealedFrom, ...(moved.lease ? { lease: moved.lease } : {}) };
 }
@@ -576,7 +581,8 @@ export async function selectPage(
 /** Carry a revealed hidden tab's origin label and lease over to the visible tab that replaced it. */
 async function moveRevealedTab(backend: LeaseBackend, fromId: string, toId: string): Promise<{ lease?: LeaseToken }> {
   const origin = await readOrigin(backend, fromId).catch(() => undefined);
-  if (origin) await recordOrigin(backend, toId, { label: origin.label, now: origin.createdAt });
+  // Who opened it carries over, unknown included. `group` does not: the new tab is in none yet.
+  if (origin) await recordOrigin(backend, toId, { label: origin.label, now: origin.createdAt, openedBy: origin.openedBy ?? "unknown", keptWhy: "shown" });
   const lease = await readLease(backend, fromId).catch(() => undefined);
   if (!lease) return {};
   await releaseLeaseFor(backend, fromId);

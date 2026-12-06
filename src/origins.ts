@@ -30,18 +30,37 @@
  * "human". Never add a "human" value here.
  */
 import { focusDenied } from "./focusPolicy.ts";
-import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserDriver, PageInfo } from "./driver.ts";
-import { BACKEND_KEY_SOURCE, defaultLabel, leaseDir, listLeases, type LeaseBackend } from "./leases.ts";
-import { reserveAgentTab } from "./ownedTabs.ts";
+import { BACKEND_KEY_SOURCE, defaultLabel, isLongLivedProcess, leaseDir, listLeases, type LeaseBackend } from "./leases.ts";
+import { popupsSettled, reserveAgentTab } from "./ownedTabs.ts";
+import { scheduleGrouping } from "./tabGrouping.ts";
 import { noteActivity } from "./agent-grid/activity.ts";
 
 /** What list_pages can say about where a tab came from. There is deliberately
  *  no "human": see the file header. */
 export type PageOrigin = "agent" | "unknown";
 
-export interface OriginRecord {
+/** Why a tab was left open on purpose: opened or shown for the person, or release_page{close:false}. */
+export type KeptWhy = "shown" | "released";
+
+/**
+ * What a cleanup needs to tell a leftover from a tab someone wants (#30). Every field is optional
+ * because records written before 3.13.0 lack them: A MISSING FIELD MEANS UNKNOWN, AND AN UNKNOWN TAB
+ * IS LEFT OPEN.
+ */
+export interface OriginOwnership {
+  /** "server": the MCP server, whose tabs end with it. "cli": a one-shot call, whose tab is meant to outlive it. */
+  openedBy?: "server" | "cli";
+  kept?: boolean;
+  /** Present only with kept:true. */
+  keptWhy?: KeptWhy;
+  /** Title of the tab group the toolkit put it in (./tabGrouping.ts). Written once the tab is in it. */
+  group?: string;
+}
+
+export interface OriginRecord extends OriginOwnership {
   backend: LeaseBackend;
   targetId: string;
   /** Caller-supplied agent label, or leases.ts's pid-derived default. */
@@ -71,9 +90,9 @@ const ORIGIN_FILE_RE = new RegExp(`^origin-(${BACKEND_KEY_SOURCE})-(.+)\\.json$`
 /**
  * Record that this toolkit just created `targetId`.
  *
- * ATOMICITY MATCHES leases.ts: exclusive create, never a modify in place. A
- * record is written once and thereafter only deleted, so two processes racing
- * on the same id cannot interleave a half-written file.
+ * ATOMICITY MATCHES leases.ts: exclusive create, never a modify in place.
+ * Later changes (kept, group) go through updateOrigin, which replaces the file
+ * with a rename, so a reader never sees a half-written update.
  *
  * ON EEXIST THE NEW RECORD WINS, and that is the answer to target-id reuse.
  * A browser is free to hand out an id that a closed tab used to hold. Reaping
@@ -98,14 +117,18 @@ const ORIGIN_FILE_RE = new RegExp(`^origin-(${BACKEND_KEY_SOURCE})-(.+)\\.json$`
 export async function recordOrigin(
   backend: LeaseBackend,
   targetId: string,
-  opts: { label?: string; now?: number } = {},
+  opts: { label?: string; now?: number; keptWhy?: KeptWhy; openedBy?: OriginRecord["openedBy"] | "unknown" } = {},
 ): Promise<void> {
+  const openedBy = opts.openedBy ?? (isLongLivedProcess() ? "server" : "cli");
   const record: OriginRecord = {
     backend,
     targetId,
     label: typeof opts.label === "string" && opts.label.length ? opts.label : defaultLabel(),
     pid: process.pid,
     createdAt: opts.now ?? Date.now(),
+    ...(openedBy === "unknown" ? {} : { openedBy }),
+    kept: opts.keptWhy !== undefined,
+    ...(opts.keptWhy !== undefined ? { keptWhy: opts.keptWhy } : {}),
   };
   // A tab this toolkit just opened is a tab an agent is driving: light its grid tile now
   // rather than on the next call. No-op unless a grid watcher is running; never throws. The caption
@@ -129,6 +152,92 @@ export async function recordOrigin(
   } catch {
     /* annotation only, never fail the caller's real work: see the doc comment */
   }
+}
+
+/** An update holds its lock for a few file calls; one older than this belongs to a dead process. */
+const LOCK_STALE_MS = 1_000;
+const LOCK_WAIT_MS = 1_500;
+
+/**
+ * Change a record in place, safely against other processes. Returns the new record, or undefined
+ * when there is none (or an unreadable one): an update never creates a record. Throws when the
+ * change could not be written.
+ *
+ * Two servers can update one tab at once (one records its group while another marks it kept), and a
+ * plain read-then-write would put kept:false back over kept:true. So the new contents are written to
+ * `<record>.lock`, created exclusively BEFORE the record is read, and renamed over the record. That
+ * rename is both the publish and the unlock. If a stalled holder wakes after its lock was taken over,
+ * the worst it can leave is a record that does not parse, which reads as unreadable: left open.
+ */
+export async function updateOrigin(
+  backend: LeaseBackend,
+  targetId: string,
+  change: (rec: OriginRecord) => OriginRecord,
+): Promise<OriginRecord | undefined> {
+  if (!(await readOrigin(backend, targetId))) return undefined;
+  const file = originFile(backend, targetId);
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let handle: Awaited<ReturnType<typeof open>>;
+  for (;;) {
+    try {
+      handle = await open(lock, "wx");
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() > deadline) throw err;
+    }
+    const held = await stat(lock).catch(() => undefined);
+    if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await unlink(lock).catch(() => undefined);
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  try {
+    const rec = await readOrigin(backend, targetId);
+    if (!rec) {
+      await unlink(lock).catch(() => undefined);
+      return undefined;
+    }
+    const next = change(rec);
+    await handle.writeFile(JSON.stringify(next));
+    await rename(lock, file);
+    return next;
+  } catch (err) {
+    await unlink(lock).catch(() => undefined);
+    throw err;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Record that a tab is being left open on purpose. Call it BEFORE showing or releasing the tab, so a
+ * process killed in between leaves kept:true behind, never a wanted tab marked as a leftover. If the
+ * change cannot be written the record is deleted instead: the tab then reads as unknown, which is
+ * also left open. A no-op for a tab this toolkit did not open. Never throws.
+ */
+export async function markKept(backend: LeaseBackend, targetId: string, why: KeptWhy): Promise<void> {
+  // A popup's record may still be on its way to disk; marking before it lands would be lost.
+  await popupsSettled();
+  try {
+    // "shown" wins over "released": the person has seen the tab either way.
+    await updateOrigin(backend, targetId, (r) => ({ ...r, kept: true, keptWhy: r.kept === true && r.keptWhy === "shown" ? "shown" : why }));
+  } catch {
+    await forgetOrigin(backend, targetId);
+  }
+}
+
+/** Delete one record, so the tab reads as unknown and nothing closes it. Never throws. */
+export async function forgetOrigin(backend: LeaseBackend, targetId: string): Promise<void> {
+  await unlink(originFile(backend, targetId)).catch(() => undefined);
+}
+
+/** The ownership fields of a record read from disk, each kept only if it has a value we know. */
+function ownershipOf(rec: OriginRecord): OriginOwnership {
+  return {
+    ...(rec.openedBy === "server" || rec.openedBy === "cli" ? { openedBy: rec.openedBy } : {}),
+    ...(typeof rec.kept === "boolean" ? { kept: rec.kept } : {}),
+    ...(rec.keptWhy === "shown" || rec.keptWhy === "released" ? { keptWhy: rec.keptWhy } : {}),
+    ...(typeof rec.group === "string" ? { group: rec.group } : {}),
+  };
 }
 
 /**
@@ -160,7 +269,7 @@ export async function readOrigin(backend: LeaseBackend, targetId: string): Promi
   return undefined;
 }
 
-export interface OriginSummary {
+export interface OriginSummary extends OriginOwnership {
   backend: LeaseBackend;
   targetId: string;
   label: string;
@@ -234,7 +343,7 @@ export async function listOrigins(
       out.push({ ...fromName, unreadable: "unparseable" });
       continue;
     }
-    out.push({ backend: rec.backend, targetId: rec.targetId, label: rec.label, pid: rec.pid, createdAt: rec.createdAt });
+    out.push({ backend: rec.backend, targetId: rec.targetId, label: rec.label, pid: rec.pid, createdAt: rec.createdAt, ...ownershipOf(rec) });
   }
   return out;
 }
@@ -286,7 +395,10 @@ export async function newTrackedPage(
     throw e;
   }
   slot.commit(page.id);
-  await recordOrigin(backend, page.id, { label: opts.label });
+  // Meant for the person even when CDP_DENY_FOCUS kept it in the background.
+  await recordOrigin(backend, page.id, { label: opts.label, ...(opts.focus === true ? { keptWhy: "shown" as const } : {}) });
+  // A hidden tab is in no window, so it has no tab strip to be grouped in.
+  if (page.hidden !== true) scheduleGrouping(backend, page.id);
   return page;
 }
 

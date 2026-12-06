@@ -77,7 +77,7 @@ describe("exitClosable", () => {
   const ME = 5000;
   const owned = (id: string, keepOnExit = false): OwnedTab => ({ targetId: id, backend: "chrome", keepOnExit, createdAt: 1 });
   const origin = (id: string, over: Partial<OriginSummary> = {}): [string, OriginSummary] =>
-    [id, { backend: "chrome", targetId: id, label: "agent-x", pid: ME, createdAt: 1, ...over }];
+    [id, { backend: "chrome", targetId: id, label: "agent-x", pid: ME, createdAt: 1, kept: false, ...over }];
   const lease = (id: string, over: Partial<LeaseSummary> = {}): LeaseSummary => ({
     backend: "chrome", targetId: id, label: "agent-x", pid: ME, createdAt: 1,
     lastUsedAt: 1, ttlMs: 900_000, pidAlive: true, stale: false, ...over,
@@ -87,6 +87,10 @@ describe("exitClosable", () => {
 
   test("closes a live agent tab this process opened and nobody leased", () => {
     expect(run([owned("A")], [origin("A")], [], ["A"]).map((t) => t.targetId)).toEqual(["A"]);
+  });
+
+  test("keeps a tab whose record has no kept (from before 3.13.0)", () => {
+    expect(run([owned("A")], [origin("A", { kept: undefined })], [], ["A"])).toEqual([]);
   });
 
   test("closes a tab under this process's own lease", () => {
