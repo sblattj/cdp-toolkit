@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.12.0] - 2026-12-06
+
+### Changed
+
+- **`CDP_HIDDEN_TABS=1` now opens ordinary background tabs; hidden tabs moved to `CDP_HIDDEN_TABS=always`.** On Helium 0.22 (Chromium 158) a plain `{background:true}` tab leaves both the front app and the active tab alone, so there is no reason to hide agent tabs where nobody can see or close them. `true`, `yes` and `on` changed the same way. Set `always` on a browser that still comes to the front when a background tab opens, such as Vivaldi. With `1` set today, expect these differences: agent tabs show in the tab strip and in `list_pages` as ordinary pages without `hidden:true`; only `CDP_MAX_AGENT_TABS` limits them, not `CDP_HIDDEN_TABS_MAX`; they can open popups; `select_page {focus:true}` raises the tab itself instead of reopening it; and they outlive a server that crashes or is killed with SIGKILL, where hidden tabs went away with its connection. A normal exit still closes them.
+
+### Fixed
+
+- **A `chrome://` page can no longer crash the browser through a hidden tab.** Fixes #29. `chrome://settings` and `chrome://bookmarks` in a hidden target crash the whole browser (SIGSEGV on Helium 0.22 and Vivaldi 8.3), and so do `view-source:chrome://settings` on Helium and `vivaldi://settings` on Vivaldi. `new_page` now opens any `chrome:` URL, or a browser's own name for one, as an ordinary background tab even under `CDP_HIDDEN_TABS=always`, and `navigate_page` (by URL or history) and `performance_trace {navigateTo}` refuse one in a hidden tab, another process's included, before the browser sees it.
+
 ## [3.11.2] - 2026-12-06
 
 ### Fixed
