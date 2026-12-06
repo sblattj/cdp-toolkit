@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- **`list_leases` no longer reports a live lease on another process's hidden tab as `target-gone`.** Fixes #28. It compared leases with `page` targets only, but the browser lists another process's hidden tab (`CDP_HIDDEN_TABS=1`) as type `other`, so a tab in use looked abandoned. It now compares with every target the browser has, which also corrects a lease on an out-of-process iframe. A closed tab still reads `target-gone`, and a dead owner or an elapsed ttl still makes any lease stale. Only the report was wrong: `claim_page` already refused to take over such a tab. `bun run lease-hidden:smoke` checks it live with two MCP servers on a throwaway headless browser (`CHROME_BIN`).
+
 ## [3.11.1] - 2026-11-30
 
 ### Fixed

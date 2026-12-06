@@ -322,3 +322,57 @@ describe("reap wiring: list_leases", () => {
     expect(res.leases.map((l) => l.targetId)).toContain("REAP-5");
   });
 });
+
+/* ------------------------------ target-gone means gone ------------------------------ */
+
+describe("list_leases: target-gone is judged against every target, not only pages", () => {
+  const lease = async (id: string, over: Partial<LeaseRecord> = {}) => {
+    const now = Date.now();
+    const rec: LeaseRecord = {
+      backend: "chrome", targetId: id, nonce: "f".repeat(24), pid: process.pid, label: id, createdAt: now, lastUsedAt: now, ttlMs: 900_000, ...over,
+    };
+    await writeFile(leaseFile("chrome", id), JSON.stringify(rec));
+  };
+  const staleOf = async (stub: ReturnType<typeof stubDriver>) =>
+    Object.fromEntries((await listLeasesTool(stub.driver)).leases.map((l) => [l.targetId, l.stale]));
+
+  for (const strict of [false, true]) {
+    const mode = strict ? "strict" : "default";
+    test(`${mode}: another process's hidden tab (type "other") and a leased iframe read live, a closed tab reads target-gone`, async () => {
+      if (strict) strictOn();
+      const stub = stubDriver({
+        pages: [page("VISIBLE")],
+        hidden: [{ ...page("HIDDEN"), type: "other" }, { ...page("FRAME"), type: "iframe" }],
+      });
+      for (const id of ["VISIBLE", "HIDDEN", "FRAME", "CLOSED"]) await lease(id);
+      expect(await staleOf(stub)).toEqual({ VISIBLE: false, HIDDEN: false, FRAME: false, CLOSED: "target-gone" });
+      expect(stub.closed).toEqual([]);
+    });
+  }
+
+  test("a hidden tab's lease still goes stale when its owner died or its ttl elapsed", async () => {
+    const stub = stubDriver({ hidden: [{ ...page("DEAD"), type: "other" }, { ...page("OLD"), type: "other" }] });
+    await lease("DEAD", { pid: 999_999 });
+    await lease("OLD", { lastUsedAt: 1, ttlMs: 1 });
+    expect(await staleOf(stub)).toEqual({ DEAD: "dead-pid", OLD: "expired" });
+  });
+
+  test("the activity beacon is still read on pages only", async () => {
+    const stub = stubDriver({ pages: [page("VISIBLE")], hidden: [{ ...page("HIDDEN"), type: "other" }], beacon: {} });
+    await lease("VISIBLE");
+    await lease("HIDDEN");
+    await listLeasesTool(stub.driver);
+    expect(stub.beaconReads).toEqual(["VISIBLE"]);
+  });
+
+  test("the strict-mode reap never closes another process's hidden tab", async () => {
+    strictOn();
+    const stub = stubDriver({ hidden: [{ ...page("OLD"), type: "other" }] });
+    await recordOrigin("chrome", "OLD", { label: "holder" });
+    await lease("OLD", { lastUsedAt: 1, ttlMs: 1 });
+    const res = await listLeasesTool(stub.driver);
+    expect(stub.closed).toEqual([]);
+    expect("reaped" in res).toBe(false);
+    expect(await readLease("chrome", "OLD")).toBeDefined();
+  });
+});

@@ -326,13 +326,17 @@ export async function listLeasesTool(
   // Never on a read-only endpoint (#15): reapAllowed.
   const reaped = requireLease() && reapAllowed(driver) ? await reapStaleAgentTabs(driver, backend) : [];
   const reapedIds = new Set(reaped.map((r) => r.targetId));
-  const livePages = await driver.listPages();
-  const liveIds = livePages.map((p) => p.id);
+  // EVERY target, not the page-only listing (#28): "target-gone" has to mean the browser has no
+  // target with that id. Another process's hidden tab (CDP_HIDDEN_TABS) is listed as type "other",
+  // and a lease can sit on an iframe, so a page-only set reports a lease in use as abandoned.
+  const targets = await driver.listPages({ all: true });
+  const liveIds = targets.map((t) => t.id);
   // liveBackend scopes the target-gone test to the browser these ids came from,
   // so leases held on the OTHER backend are not mislabeled as reclaimable.
   const all = await listLeases({ liveIds, liveBackend: backend });
   const kept = all.filter((l) => !(l.backend === backend && reapedIds.has(l.targetId)));
-  const liveSet = new Set(liveIds);
+  // The beacon is read on pages only. BiDi leaves `type` unset and lists only top-level contexts.
+  const pageIds = new Set(targets.filter((t) => t.type === undefined || t.type === "page").map((t) => t.id));
   const now = Date.now();
   const leases: LeaseRow[] = [];
   for (const row of kept) {
@@ -344,9 +348,9 @@ export async function listLeasesTool(
     // rather than the honest "we cannot say" an unreadable row already means.
     const computed: LeaseRow = row.unreadable !== undefined ? row : { ...row, idleMs: now - row.lastUsedAt, expiresAt: row.lastUsedAt + row.ttlMs };
     // A row this driver cannot speak to at all: other backend, unreadable
-    // record (its targetId came from a FILENAME, not from the browser), or a
-    // tab that is simply not open any more.
-    if (row.backend !== backend || row.unreadable !== undefined || !liveSet.has(row.targetId)) {
+    // record (its targetId came from a FILENAME, not from the browser), a tab
+    // that is simply not open any more, or a target that is not a page here.
+    if (row.backend !== backend || row.unreadable !== undefined || !pageIds.has(row.targetId)) {
       leases.push(computed);
       continue;
     }

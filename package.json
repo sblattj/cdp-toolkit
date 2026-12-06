@@ -85,6 +85,7 @@
     "lease:smoke": "bun run ./test/lease-smoke.ts",
     "agent-grid:smoke": "bun run ./test/agent-grid-smoke.ts --overlay",
     "agent-grid:mcp-smoke": "bun run ./test/agent-grid-mcp-smoke.ts",
+    "lease-hidden:smoke": "bash ./test/lease-hidden-smoke.sh",
     "staleness:smoke": "bun run ./test/staleness-smoke.ts",
     "input:smoke": "bun run ./test/input-smoke.ts",
     "extension:smoke": "bun run ./test/extension-smoke.ts",
