@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.13.0] - 2026-12-06
+
+### Added
+
+- **Each tab's origin record now says who opened it and whether it was left open on purpose.** Fixes #30. `openedBy` is `server` or `cli`, `kept` is true or false, and `keptWhy` is `shown` (`focus:true`) or `released` (`release_page {close:false}`). `kept:true` is written before the tab is shown or released, and if that write fails the record is removed, so a cleanup never mistakes a wanted tab for a leftover. Records from older versions lack the fields: treat that as unknown and leave the tab open.
+- **Opt-in tab groups: `CDP_TAB_GROUPS=1`.** A background tab joins a group named after its `label`, else `CDP_AGENT_LABEL`, else `CDP_TAB_GROUP_AGENTS` (default `agents`). A tab opened or shown for the person joins `CDP_TAB_GROUP_PERSON` (default `For you`). The record's `group` holds the title once the tab is in it. Off by default, because it installs the tab-groups helper extension in the browser profile. Grouping runs after `new_page` returns and a failure leaves the tab ungrouped. A tab the person drags out is not put back, and tabs the person opened are never grouped. Chrome-family browsers with native tab groups only.
+- `list_tab_groups` rows, and the rows `group_tabs` and `ungroup_tabs` return, include `pinned`.
+
+### Changed
+
+- Close on exit and the `CDP_REQUIRE_LEASE` reap leave open a tab whose record says `kept:true`, one the person moved out of its automatic group, and one whose record has no `kept` (opened by an older version).
+
 ## [3.12.0] - 2026-12-06
 
 ### Changed
