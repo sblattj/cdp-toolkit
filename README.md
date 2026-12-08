@@ -298,7 +298,7 @@ That shape is deliberate. The MCP **2026-07-28** revision puts lazy discovery on
 The whole 53-tool surface, as `search_tools {}` prints it on the default profile under Chrome:
 
 ```
-cdp-toolkit 3.13.0 · browser=chrome · 53 tools available, 7 in tools/list (CDP_TOOL_PROFILE=gateway)
+cdp-toolkit 3.14.0 · browser=chrome · 53 tools available, 7 in tools/list (CDP_TOOL_PROFILE=gateway)
 [partly listed] core (13): list_pages, new_page, close_page, inspect_page_close_state, select_page, navigate_page, wait_for, take_snapshot, click, fill, type_text, evaluate_script, take_screenshot
 [hidden] input (9): hover, drag, scroll, dispatch_mouse, press_key, fill_form, upload_file, focus_emulation, click_focus_gated
 [hidden] cookies (3): list_cookies, set_cookie, delete_cookies

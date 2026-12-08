@@ -7,11 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.14.0] - 2026-12-07
+
+Fixes #31, #32.
+
 ### Added
 
-- **Opt-in beforeunload handling for `close_page`.** Fixes #31. On Chromium, `respectBeforeUnload:true` requests a normal page close, dismisses a beforeunload prompt to keep the tab open, and reports success only after confirming the target is gone. A close that may still finish in Chromium is reported as `unconfirmed` with the lease retained. Firefox rejects the option. All entry points reject unknown arguments and `respectBeforeUnload:null`. The library rejects an `endpoint` key. The CLI accepts both `--respectBeforeUnload` and `--respectBeforeUnload=true`.
+- **Opt-in beforeunload handling for `close_page`.** On Chromium, `respectBeforeUnload:true` requests a normal page close, dismisses a beforeunload prompt to keep the tab open, and reports success only after confirming the target is gone. A close that may still finish in Chromium is reported as `unconfirmed` with the lease retained. Firefox rejects the option. All entry points reject unknown arguments and `respectBeforeUnload:null`. The library rejects an `endpoint` key. The CLI accepts both `--respectBeforeUnload` and `--respectBeforeUnload=true`.
 
-- **Read-only page-close inspection on Chromium.** Fixes #32. `inspect_page_close_state` reports document identity, browser tab activation when available, embedded documents, author-closed shadow DOM, editors, scripts in the DOM, Window unload listeners, changed form controls and playing media. Incomplete observations carry explicit reasons. A separate list identifies what every inspection leaves unobserved. Unknown arguments are rejected. The library rejects an `endpoint` key.
+- **Read-only page-close inspection on Chromium.** `inspect_page_close_state` reports document identity, browser tab activation when available, embedded documents, author-closed shadow DOM, editors, scripts in the DOM, Window unload listeners, changed form controls and playing media. Incomplete observations carry explicit reasons. A separate list identifies what every inspection leaves unobserved. Unknown arguments are rejected. The library rejects an `endpoint` key.
 
 ## [3.13.0] - 2026-12-06
 
