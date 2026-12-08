@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- **`close_page` can close a tab only if nothing in it can be lost (#34).** On Chromium, pass the `documentId` from `inspect_page_close_state` as `ifUntouched`. The check runs inside the same call, right before the close: same document, not the active tab, opened by this toolkit, no tool that may change a page has run on it, never on screen, no input and no text in a field. Otherwise the tab stays open with `status:"kept"` and a reason. Tabs opened by an earlier version are always kept. Firefox rejects the option. Calls without it behave as before.
+
 ## [3.14.0] - 2026-12-07
 
 Fixes #31, #32.

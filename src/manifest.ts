@@ -110,6 +110,10 @@ export const MANIFEST: ToolSpec[] = [
         "respectBeforeUnload": {
           "type": "boolean",
           "description": "Chromium only. Request a normal close, decline a beforeunload prompt, and verify the tab is gone before reporting success. Default false."
+        },
+        "ifUntouched": {
+          "type": "string",
+          "description": "Chromium only. documentId from inspect_page_close_state. Close only if the tab still shows that document and nothing in it can be lost; otherwise it stays open with status kept and a reason."
         }
       },
       "required": [

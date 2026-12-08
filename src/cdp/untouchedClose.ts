@@ -1,0 +1,77 @@
+/**
+ * close_page {ifUntouched}: is this still the inspected document, with nothing in it to lose?
+ * Both functions return the reason to keep the tab, or undefined. Anything unknown is a reason.
+ * Reasons never carry page content.
+ */
+import { setTimeout as delay } from "node:timers/promises";
+import { chromeLeaseBackend } from "../leases.ts";
+import { readOrigin } from "../origins.ts";
+import { inspectForClose, readPageState, type PageState } from "../tools/inspect-page-close-state.ts";
+import { HELPER_EXTENSION_ID, liveTabGroupsHelper } from "../tools/tab-groups.ts";
+import type { SessionSend } from "./guardedClose.ts";
+import { requestWorkerStart } from "./workers.ts";
+
+const HELPER_WAIT_MS = 3_000;
+/** Most real pages have these. They stand for edits the page check can't see, which the record and the
+ *  activation, input and text checks rule out together. */
+const RULED_OUT = new Set(["scripted-page", "unload-listener"]);
+
+const OTHER_DOCUMENT = "The tab no longer shows the inspected document.";
+
+async function recordReason(targetId: string): Promise<string | undefined> {
+  const origin = await readOrigin(chromeLeaseBackend(), targetId);
+  if (origin?.untouched === undefined) return "There is no record that this toolkit opened the tab and tracked changes to it.";
+  if (origin.untouched !== true) return "A tool that may change the page has run on this tab.";
+  if (origin.keptWhy === "shown") return "The tab was opened or shown for a person.";
+  return undefined;
+}
+
+function pageReason(state: PageState | undefined): string | undefined {
+  if (!state || typeof state.used !== "boolean" || typeof state.hasText !== "boolean") return "The page's use could not be read.";
+  if (state.used) return "The page was on screen or received input.";
+  if (state.hasText) return "A text field on the page holds text.";
+  if (state.changed || state.editor || state.playing) return "The page has a changed field, an editor or playing media.";
+  if (state.formUnreadable || state.mediaUnreadable) return "A field or media element on the page could not be read.";
+  return undefined;
+}
+
+/** Start the tab-groups helper if it is installed and asleep. Never installs it. */
+async function wakeHelper(targetId: string): Promise<void> {
+  if (await liveTabGroupsHelper()) return;
+  if (!(await requestWorkerStart(HELPER_EXTENSION_ID, targetId)).startRequested) return;
+  const deadline = Date.now() + HELPER_WAIT_MS;
+  while (!(await liveTabGroupsHelper()) && Date.now() < deadline) await delay(50);
+}
+
+export async function whyKept(targetId: string, documentId: string): Promise<string | undefined> {
+  const recorded = await recordReason(targetId);
+  if (recorded) return recorded;
+  await wakeHelper(targetId).catch(() => undefined);
+  const { inspection, state } = await inspectForClose({ target: targetId });
+  if (inspection.documentId !== null && inspection.documentId !== documentId) return OTHER_DOCUMENT;
+  if (inspection.unknown.length) {
+    return `Could not be determined: ${inspection.unknown.map(({ field, reason }) => `${field} (${reason})`).join(", ")}`;
+  }
+  if (inspection.documentId !== documentId) return OTHER_DOCUMENT;
+  if (inspection.active !== false) return "The tab is the active tab in its window.";
+  const blockers = inspection.blockers.filter((kind) => !RULED_OUT.has(kind));
+  if (blockers.length) return `The page has: ${blockers.join(", ")}.`;
+  return pageReason(state);
+}
+
+/** The last look, on the session that is about to send the close. */
+export async function whyKeptNow(send: SessionSend, targetId: string, documentId: string): Promise<string | undefined> {
+  const frame = async () => (await send<{ frameTree: { frame: { id: string; loaderId: string } } }>("Page.getFrameTree")).frameTree.frame;
+  const { executionContextId } = await send<{ executionContextId: number }>(
+    "Page.createIsolatedWorld", { frameId: (await frame()).id, worldName: "cdp-toolkit-close-inspection" },
+  );
+  const { result, exceptionDetails } = await send<{ result?: { value?: PageState }; exceptionDetails?: unknown }>(
+    "Runtime.evaluate", { expression: `(${readPageState.toString()})()`, contextId: executionContextId, returnByValue: true },
+  );
+  const reason = pageReason(exceptionDetails ? undefined : result?.value);
+  if (reason) return reason;
+  if ((await frame()).loaderId !== documentId) return OTHER_DOCUMENT;
+  return recordReason(targetId);
+}
+
+/* CDP: Page.getFrameTree/createIsolatedWorld; Runtime.evaluate. */

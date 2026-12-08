@@ -412,7 +412,7 @@ export function buildServer(): Server {
         const unexpected = Object.keys(inner).filter((key) => key !== "name" && key !== "arguments");
         if (unexpected.length) {
           const hint = inner.name === "close_page"
-            ? "Use arguments.respectBeforeUnload for close_page."
+            ? "Use arguments.respectBeforeUnload or arguments.ifUntouched for close_page."
             : "Use arguments.target and optional arguments.lease for inspect_page_close_state.";
           return { content: [{ type: "text" as const, text: `call_tool unknown argument(s): ${unexpected.join(", ")}. ${hint}` }], isError: true };
         }
@@ -454,7 +454,8 @@ async function runTool(name: string, args: unknown) {
   // down to whichever resolution path the tool eventually reaches, so a tool
   // added tomorrow is covered with no action from whoever writes it. Reading
   // 'lease' off args here is the only place the MCP layer knows the key exists.
-  // The tool name rides an async scope too, for the agent grid's tile caption only.
+  // The tool name rides an async scope too, for the agent grid's tile caption and the
+  // page-change record (src/pageTouch.ts).
   return withToolName(name, () => withLeaseScope(leaseFromArgs(args), async () => {
     if (BROWSER === "chrome") {
       const fn = dispatch[name];

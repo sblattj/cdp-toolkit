@@ -37,6 +37,7 @@ import { BACKEND_KEY_SOURCE, defaultLabel, isLongLivedProcess, leaseDir, listLea
 import { popupsSettled, reserveAgentTab } from "./ownedTabs.ts";
 import { scheduleGrouping } from "./tabGrouping.ts";
 import { noteActivity } from "./agent-grid/activity.ts";
+import { runsCode } from "./pageTouch.ts";
 
 /** What list_pages can say about where a tab came from. There is deliberately
  *  no "human": see the file header. */
@@ -69,6 +70,9 @@ export interface OriginRecord extends OriginOwnership {
    *  unlike a lease, this record stays meaningful after that pid is gone. */
   pid: number;
   createdAt: number;
+  /** true: opened by a version that records page changes, and none so far. Missing means unknown.
+   *  Never goes back to true. Not part of any listing; close_page {ifUntouched} reads it. */
+  untouched?: boolean;
 }
 
 /** Same character policy as leaseFile, so the two stores agree on what a
@@ -117,7 +121,7 @@ const ORIGIN_FILE_RE = new RegExp(`^origin-(${BACKEND_KEY_SOURCE})-(.+)\\.json$`
 export async function recordOrigin(
   backend: LeaseBackend,
   targetId: string,
-  opts: { label?: string; now?: number; keptWhy?: KeptWhy; openedBy?: OriginRecord["openedBy"] | "unknown" } = {},
+  opts: { label?: string; now?: number; keptWhy?: KeptWhy; openedBy?: OriginRecord["openedBy"] | "unknown"; untouched?: boolean } = {},
 ): Promise<void> {
   const openedBy = opts.openedBy ?? (isLongLivedProcess() ? "server" : "cli");
   const record: OriginRecord = {
@@ -129,6 +133,7 @@ export async function recordOrigin(
     ...(openedBy === "unknown" ? {} : { openedBy }),
     kept: opts.keptWhy !== undefined,
     ...(opts.keptWhy !== undefined ? { keptWhy: opts.keptWhy } : {}),
+    ...(opts.untouched === true ? { untouched: true } : {}),
   };
   // A tab this toolkit just opened is a tab an agent is driving: light its grid tile now
   // rather than on the next call. No-op unless a grid watcher is running; never throws. The caption
@@ -222,6 +227,21 @@ export async function markKept(backend: LeaseBackend, targetId: string, why: Kep
     await updateOrigin(backend, targetId, (r) => ({ ...r, kept: true, keptWhy: r.kept === true && r.keptWhy === "shown" ? "shown" : why }));
   } catch {
     await forgetOrigin(backend, targetId);
+  }
+}
+
+/**
+ * Record that a tool may change this page. Call it BEFORE the tool runs. If the change cannot be
+ * written the record is removed, or blanked when even that fails: without a readable record
+ * close_page {ifUntouched} leaves the tab open. Never throws.
+ */
+export async function markTouched(backend: LeaseBackend, targetId: string): Promise<void> {
+  if ((await readOrigin(backend, targetId))?.untouched !== true) return;
+  try {
+    await updateOrigin(backend, targetId, (r) => ({ ...r, untouched: false }));
+  } catch {
+    const file = originFile(backend, targetId);
+    await unlink(file).catch(() => writeFile(file, "").catch(() => undefined));
   }
 }
 
@@ -396,7 +416,11 @@ export async function newTrackedPage(
   }
   slot.commit(page.id);
   // Meant for the person even when CDP_DENY_FOCUS kept it in the background.
-  await recordOrigin(backend, page.id, { label: opts.label, ...(opts.focus === true ? { keptWhy: "shown" as const } : {}) });
+  await recordOrigin(backend, page.id, {
+    label: opts.label,
+    ...(opts.focus === true ? { keptWhy: "shown" as const } : {}),
+    untouched: driver.closePageIfUntouched !== undefined && !runsCode(opts.url),
+  });
   // A hidden tab is in no window, so it has no tab strip to be grouped in.
   if (page.hidden !== true) scheduleGrouping(backend, page.id);
   return page;

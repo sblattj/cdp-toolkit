@@ -8,6 +8,7 @@
 import { CdpConnection, CdpError, listTargets, openBrowser, openPage, resolveTarget, type PageConnection } from "../client.ts";
 import { openSession } from "./session.ts";
 import { closeRespectingBeforeUnload } from "./guardedClose.ts";
+import { whyKept, whyKeptNow } from "./untouchedClose.ts";
 import { keepFrontApp } from "../frontApp.ts";
 import type { Target, TargetSelector } from "../types.ts";
 import { chromeLeaseBackend, isLongLivedProcess, LeaseConflictError } from "../leases.ts";
@@ -2120,7 +2121,14 @@ class CdpBrowserDriver implements BrowserDriver {
     });
   }
   async closePageRespectingBeforeUnload(id: string): Promise<GuardedCloseResult> {
-    const close = () => closeRespectingBeforeUnload(id);
+    return this.guardedClose(id, () => closeRespectingBeforeUnload(id));
+  }
+  async closePageIfUntouched(id: string, documentId: string): Promise<GuardedCloseResult> {
+    const why = await whyKept(id, documentId);
+    if (why) return { success: false, status: "kept", reason: why };
+    return this.guardedClose(id, () => closeRespectingBeforeUnload(id, (send) => whyKeptNow(send, id, documentId)));
+  }
+  private async guardedClose(id: string, close: () => Promise<GuardedCloseResult>): Promise<GuardedCloseResult> {
     const result = await (hiddenOwnerOf(id) ? close() : keepFrontApp(close));
     if (result.success) beaconSessions.drop(beaconKey(id));
     return result;

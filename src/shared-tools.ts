@@ -37,7 +37,7 @@ import { focusDenied } from "./focusPolicy.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
-  BandedCapture, BrowserCookie, BrowserDriver, GuardedCloseStatus, Capability, DragDestination, DriverUid, ElementLocator, NavigateResult, PageDriver, PageInfo, SnapshotNode, TextInputPath,
+  BandedCapture, BrowserCookie, BrowserDriver, GuardedCloseResult, GuardedCloseStatus, Capability, DragDestination, DriverUid, ElementLocator, NavigateResult, PageDriver, PageInfo, SnapshotNode, TextInputPath,
 } from "./driver.ts";
 import { isTiledCapture } from "./driver.ts";
 import { stitchPngBandsToFile } from "./png.ts";
@@ -47,7 +47,9 @@ import {
   type LeaseBackend, type LeaseStaleReason, type LeaseToken,
 } from "./leases.ts";
 import { installBeacon, probeRendererActivity, rendererProbeSupported } from "./activity.ts";
-import { markKept, newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
+import { currentToolName, withToolName } from "./agent-grid/activity.ts";
+import { runsCode } from "./pageTouch.ts";
+import { markKept, markTouched, newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
 import { forgetOwnedTab, markShownToHuman, moveOwnedTab } from "./ownedTabs.ts";
 import { scheduleGrouping } from "./tabGrouping.ts";
 import { isWorkerSelector, WORKER_SELECTOR_PAGE_ONLY_MESSAGE, WORKER_SELECTOR_UNSUPPORTED_MESSAGE } from "./workers.ts";
@@ -512,14 +514,16 @@ export async function newPage(
 
 export const GUARDED_CLOSE_FIREFOX_MESSAGE = "close_page respectBeforeUnload is not supported on Firefox (WebDriver BiDi)";
 
+export const UNTOUCHED_CLOSE_FIREFOX_MESSAGE = "close_page ifUntouched is not supported on Firefox (WebDriver BiDi)";
+
 export function assertClosePageArgs(value: unknown): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new SharedToolError("close_page expects an object with target and optional respectBeforeUnload and lease");
+    throw new SharedToolError("close_page expects an object with target and optional respectBeforeUnload, ifUntouched and lease");
   }
-  const args = value as { target?: unknown; respectBeforeUnload?: unknown };
-  const unexpected = Object.keys(args).filter((key) => !["target", "respectBeforeUnload", "lease"].includes(key));
+  const args = value as { target?: unknown; respectBeforeUnload?: unknown; ifUntouched?: unknown };
+  const unexpected = Object.keys(args).filter((key) => !["target", "respectBeforeUnload", "ifUntouched", "lease"].includes(key));
   if (unexpected.length) {
-    throw new SharedToolError(`close_page unknown argument(s): ${unexpected.join(", ")}. Use target and optional respectBeforeUnload and lease.`);
+    throw new SharedToolError(`close_page unknown argument(s): ${unexpected.join(", ")}. Use target and optional respectBeforeUnload, ifUntouched and lease.`);
   }
   if (typeof args.target !== "string" || !args.target.trim()) {
     throw new SharedToolError("close_page requires an explicit target; refusing to guess which page to close");
@@ -527,20 +531,43 @@ export function assertClosePageArgs(value: unknown): void {
   if (args.respectBeforeUnload !== undefined && typeof args.respectBeforeUnload !== "boolean") {
     throw new SharedToolError("close_page respectBeforeUnload must be a boolean");
   }
+  if (args.ifUntouched !== undefined) {
+    if (typeof args.ifUntouched !== "string" || !args.ifUntouched.trim()) {
+      throw new SharedToolError("close_page ifUntouched must be the documentId that inspect_page_close_state returned");
+    }
+    if (args.respectBeforeUnload === false) {
+      throw new SharedToolError("close_page ifUntouched always respects beforeunload; drop respectBeforeUnload:false");
+    }
+  }
 }
 
 export async function closePage(
   driver: BrowserDriver,
-  args: { target?: TargetSelector; respectBeforeUnload?: boolean },
+  args: { target?: TargetSelector; respectBeforeUnload?: boolean; ifUntouched?: string },
 ): Promise<{ closed: string; success: boolean; leaseReleased?: boolean; status?: GuardedCloseStatus; reason?: string }> {
   assertClosePageArgs(args);
+  const documentId = args.ifUntouched;
+  if (documentId !== undefined) {
+    const close = driver.closePageIfUntouched?.bind(driver);
+    if (!close) throw new SharedToolError(UNTOUCHED_CLOSE_FIREFOX_MESSAGE);
+    // Named for library callers: without a tool name the lease gate would record a page change.
+    return withToolName(currentToolName() ?? "close_page", () => closeResolved(driver, args, (id) => close(id, documentId)));
+  }
   const guardedClose = args.respectBeforeUnload ? driver.closePageRespectingBeforeUnload?.bind(driver) : undefined;
   if (args.respectBeforeUnload && !guardedClose) {
     throw new SharedToolError(GUARDED_CLOSE_FIREFOX_MESSAGE);
   }
+  return closeResolved(driver, args, guardedClose);
+}
+
+async function closeResolved(
+  driver: BrowserDriver,
+  args: { target?: TargetSelector; ifUntouched?: string },
+  guardedClose: ((id: string) => Promise<GuardedCloseResult>) | undefined,
+): Promise<{ closed: string; success: boolean; leaseReleased?: boolean; status?: GuardedCloseStatus; reason?: string }> {
   const p = await resolvePage(driver, args.target);
   if (guardedClose && p.type !== "page" && p.type !== "other") {
-    throw new SharedToolError("close_page respectBeforeUnload requires a browser tab");
+    throw new SharedToolError(`close_page ${args.ifUntouched === undefined ? "respectBeforeUnload" : "ifUntouched"} requires a browser tab`);
   }
   const res = guardedClose ? await guardedClose(p.id) : await driver.closePage(p.id);
   // A failed close (target refused to close, or was already gone) must leave
@@ -686,6 +713,8 @@ export async function navigatePage(
 ): Promise<LegacyNavigateResult> {
   const mode = resolveNavigateMode(args);
   return withPage(driver, args.target, async (page) => {
+    // Any other navigation leaves the tab's "untouched" mark alone (pageTouch.ts).
+    if (runsCode(args.url)) await markTouched(backendOf(driver), page.info.id);
     const r = await page.navigate(mode.mode === "history" ? { ...args, history: mode.history } : args);
     return {
       url: r.url,

@@ -196,7 +196,7 @@ export function parseArgv(argv: string[]): ParsedArgs {
   }
 
   if (out.tool === "close_page" && extraPositionals.length) {
-    throw new Error(`close_page unexpected positional argument(s): ${extraPositionals.join(", ")}. Use --target and optional --respectBeforeUnload.`);
+    throw new Error(`close_page unexpected positional argument(s): ${extraPositionals.join(", ")}. Use --target and optional --respectBeforeUnload or --ifUntouched.`);
   }
   // --json first, then explicit flags win.
   if (jsonObj) out.args = { ...jsonObj };

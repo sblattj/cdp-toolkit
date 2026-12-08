@@ -8,9 +8,16 @@ function refused(status: GuardedCloseStatus, reason: string): GuardedCloseResult
   return { success: false, status, reason };
 }
 
-/** The caller has already resolved the exact id and checked its lease. A private
+export type SessionSend = <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
+
+/** `whyNot` runs on the page session as the last step before the close. A reason keeps the tab open.
+ *
+ * The caller has already resolved the exact id and checked its lease. A private
  * browser socket observes target destruction even after the page session detaches. */
-export async function closeRespectingBeforeUnload(targetId: string): Promise<GuardedCloseResult> {
+export async function closeRespectingBeforeUnload(
+  targetId: string,
+  whyNot?: (send: SessionSend) => Promise<string | undefined>,
+): Promise<GuardedCloseResult> {
   const conn = await openBrowser({ timeoutMs: SETUP_TIMEOUT_MS }).catch(() => undefined);
   if (!conn) return refused("not-requested", "The browser debugger connection could not be opened. No close was requested.");
   let closeRequested = false;
@@ -56,6 +63,14 @@ export async function closeRespectingBeforeUnload(targetId: string): Promise<Gua
     }
     if (targetGone) return refused("not-requested", "The target disappeared before close was requested.");
     if (dialog) return refused("dialog", "A JavaScript dialog is already open and needs attention. No close was requested.");
+
+    if (whyNot) {
+      const reason = await whyNot((method, params = {}) => conn.send(method, params, { sessionId }))
+        .catch(() => "The last check before the close could not be completed.");
+      if (reason) return refused("kept", reason);
+      if (targetGone) return refused("not-requested", "The target disappeared before close was requested.");
+      if (dialog) return refused("dialog", "A JavaScript dialog is already open and needs attention. No close was requested.");
+    }
 
     closeRequested = true;
     deadline = setTimeout(async () => {

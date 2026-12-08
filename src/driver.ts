@@ -778,7 +778,7 @@ export type LifetimeModel = "per-call" | "session";
  */
 export type TextInputPath = "trusted" | "execCommand" | "setter" | "skipped";
 
-export type GuardedCloseStatus = "not-requested" | "canceled" | "dialog" | "unconfirmed";
+export type GuardedCloseStatus = "kept" | "not-requested" | "canceled" | "dialog" | "unconfirmed";
 export type GuardedCloseResult = { success: true } | { success: false; status: GuardedCloseStatus; reason: string };
 
 /** Browser-scoped operations. One per browser process. */
@@ -801,6 +801,8 @@ export interface BrowserDriver {
   closePage(id: string): Promise<{ success: boolean }>;
   /** For backends that can observe and decline beforeunload dialogs. The id is already lease-checked. */
   closePageRespectingBeforeUnload?(id: string): Promise<GuardedCloseResult>;
+  /** The same close, only if the tab still shows `documentId` and nothing in it can be lost. */
+  closePageIfUntouched?(id: string, documentId: string): Promise<GuardedCloseResult>;
   /** Bring a page to the front: takes the user's active tab and window focus. Only an explicit
    *  opt-in may call this (select_page with focus:true); nothing calls it implicitly. */
   activatePage(id: string): Promise<PageInfo>;

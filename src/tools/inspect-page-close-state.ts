@@ -1,4 +1,5 @@
 import { openPage, TargetSelectionError, type PageConnection } from "../client.ts";
+import { currentToolName, withToolName } from "../agent-grid/activity.ts";
 import { LeaseConflictError } from "../leases.ts";
 import { liveTabGroupsHelper } from "./tab-groups.ts";
 
@@ -81,10 +82,11 @@ function inspectDom(root: DocumentNode, blockers: Set<Blocker>): void {
 }
 
 // Serialized into an isolated Chromium world. Only booleans leave that world.
-function readPageState() {
+export function readPageState() {
   let editor = false;
   let changed = false;
   let playing = false;
+  let hasText = false;
   let formUnreadable = false;
   let mediaUnreadable = false;
   let inertDocument: Document | undefined;
@@ -116,6 +118,9 @@ function readPageState() {
         mediaUnreadable = true;
       }
       try {
+        if (element instanceof HTMLTextAreaElement) hasText ||= element.value !== "";
+        else if (element instanceof HTMLInputElement &&
+            !/^(hidden|checkbox|radio|button|submit|reset|image|range|color|file)$/.test(element.type)) hasText ||= element.value !== "";
         if (element instanceof HTMLInputElement) {
           if (element.type === "file") {
             if (!element.files) formUnreadable = true;
@@ -154,8 +159,22 @@ function readPageState() {
       }
     }
   }
-  return { editor: editor || document.designMode.toLowerCase() === "on", changed, playing, formUnreadable, mediaUnreadable };
+  // Undefined when the browser lacks one of these, which close_page {ifUntouched} treats as unknown.
+  let used: boolean | undefined;
+  try {
+    const { eventCounts } = performance as Performance & { eventCounts: Map<string, number> };
+    used = navigator.userActivation.hasBeenActive || document.visibilityState !== "hidden" ||
+      Array.from(eventCounts.values()).some((count) => count > 0);
+    const shown = performance.getEntriesByType("visibility-state");
+    if (!shown.length) used ||= undefined;
+    else used ||= shown.some((entry) => entry.name !== "hidden");
+  } catch {
+    used = undefined;
+  }
+  return { used, hasText, editor: editor || document.designMode.toLowerCase() === "on", changed, playing, formUnreadable, mediaUnreadable };
 }
+
+export type PageState = ReturnType<typeof readPageState>;
 
 async function mainFrame(conn: PageConnection): Promise<Frame> {
   const { frameTree } = await conn.send<{ frameTree: { frame: Frame } }>("Page.getFrameTree");
@@ -190,9 +209,15 @@ async function activeTab(targetId: string, attach: Attach, signal: AbortSignal):
 
 type Attach = (target: string) => Promise<PageConnection>;
 
-/** Observe one document under the ordinary target lease gate. All attaches and
- * remote handles are scoped to the call. Never install an extension here. */
+/** A library call has no tool name, and one without a name counts as a page change (pageTouch.ts). */
 export async function inspectPageCloseState(args: { target: string; lease?: string }): Promise<Inspection> {
+  return (await withToolName(currentToolName() ?? "inspect_page_close_state", () => inspectForClose(args))).inspection;
+}
+
+/** Observe one document under the ordinary target lease gate. All attaches and
+ * remote handles are scoped to the call. Never install an extension here.
+ * `state` is what the page read returned, for close_page {ifUntouched}. */
+export async function inspectForClose(args: { target: string; lease?: string }): Promise<{ inspection: Inspection; state?: PageState }> {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new Error("inspect_page_close_state expects an object with target and optional lease");
   }
@@ -206,6 +231,7 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
 
   const connections = new Set<PageConnection>();
   let targetId: string | null = null;
+  let pageState: PageState | undefined;
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const attach = async (target: string, options: { lease?: string; pageOnly?: boolean } = {}) => {
@@ -259,6 +285,7 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
         expression: `(${readPageState.toString()})()`, contextId: executionContextId, returnByValue: true,
       });
       const state = result?.value;
+      pageState = state;
       if (exceptionDetails || !state || [
         state.editor, state.changed, state.playing, state.formUnreadable, state.mediaUnreadable,
       ].some((value) => typeof value !== "boolean")) throw new Error("page state unavailable");
@@ -302,13 +329,13 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
     const deadline = new Promise<Inspection>((resolve) => {
       timer = setTimeout(() => resolve(incomplete(targetId, "The inspection deadline elapsed.")), INSPECTION_MS);
     });
-    return await Promise.race([inspect(), deadline]);
+    return { inspection: await Promise.race([inspect(), deadline]), state: pageState };
   } catch (error) {
     if (error instanceof LeaseConflictError) throw error;
-    if (error instanceof TargetSelectionError) return incomplete(targetId, error.message);
-    return incomplete(targetId, targetId
+    if (error instanceof TargetSelectionError) return { inspection: incomplete(targetId, error.message) };
+    return { inspection: incomplete(targetId, targetId
       ? "Chromium did not return a verifiable main document."
-      : "The page target could not be resolved or its debugger connection could not be opened.");
+      : "The page target could not be resolved or its debugger connection could not be opened.") };
   } finally {
     abort.abort();
     clearTimeout(timer);

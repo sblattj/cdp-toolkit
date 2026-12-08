@@ -8,7 +8,7 @@
  */
 import type { BrowserDriver } from "./driver.ts";
 import type { ToolName } from "./index.ts";
-import { assertClosePageArgs, GUARDED_CLOSE_FIREFOX_MESSAGE, SHARED_TOOLS } from "./shared-tools.ts";
+import { assertClosePageArgs, GUARDED_CLOSE_FIREFOX_MESSAGE, UNTOUCHED_CLOSE_FIREFOX_MESSAGE, SHARED_TOOLS } from "./shared-tools.ts";
 import { BIDI_ONLY_TOOLS } from "./bidi-tools.ts";
 import { LEASE_TOOLS } from "./leases-tools.ts";
 import { BIDI_BROWSER_TOOLS } from "./bidi-browser-tools.ts";
@@ -29,4 +29,5 @@ export function assertFirefoxToolArgs(tool: string, args: unknown): void {
   if ((args as { respectBeforeUnload?: boolean }).respectBeforeUnload === true) {
     throw new Error(GUARDED_CLOSE_FIREFOX_MESSAGE);
   }
+  if ((args as { ifUntouched?: string }).ifUntouched !== undefined) throw new Error(UNTOUCHED_CLOSE_FIREFOX_MESSAGE);
 }

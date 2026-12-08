@@ -30,7 +30,8 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { currentEndpoint, leaseNamespace, type Endpoint } from "./endpoints.ts";
-import { noteActivity } from "./agent-grid/activity.ts";
+import { noteActivity, currentToolName } from "./agent-grid/activity.ts";
+import { mayChangePage } from "./pageTouch.ts";
 
 /** Opaque ownership token. Hold it, pass it back, never parse or build one. */
 export type LeaseToken = string;
@@ -445,6 +446,9 @@ export async function assertLeaseOk(
   // AFTER the check so a refused call never lights a tile. A no-op unless a grid watcher is
   // running; never throws.
   await noteActivity(backend, targetId, { url: ctx.url });
+  // Before the tool runs, so a process killed half way leaves the tab marked. Imported here because
+  // origins.ts uses this module's constants while it loads.
+  if (mayChangePage(currentToolName())) await (await import("./origins.ts")).markTouched(backend, targetId);
 }
 
 async function checkLease(

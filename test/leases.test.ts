@@ -1091,6 +1091,33 @@ describe("close_page and select_page are the third choke point", () => {
     expect(closed).toEqual([]);
   });
 
+  test("ifUntouched passes the document id on and keeps the tab and lease on refusal", async () => {
+    const { driver, closed } = stubDriver({ pages: [page("A")] });
+    const { token, record } = await claimLease("chrome", "A", { label: "agent-one" });
+    const requested: string[][] = [];
+    driver.closePageIfUntouched = async (...call) => {
+      requested.push(call);
+      return { success: false, status: "kept", reason: "why" };
+    };
+    await expect(closePage(driver, { target: "A", ifUntouched: "DOC" })).rejects.toThrow(LeaseConflictError);
+    expect(requested).toEqual([]);
+    const res = await withLeaseScope(token, () => closePage(driver, { target: "A", ifUntouched: "DOC" }));
+    expect(res).toEqual({ closed: "A", success: false, leaseReleased: false, status: "kept", reason: "why" });
+    expect(requested).toEqual([["A", "DOC"]]);
+    expect(closed).toEqual([]);
+    expect((await readLease("chrome", "A"))?.nonce).toBe(record.nonce);
+  });
+
+  test("a bad ifUntouched, or a backend without it, never falls through to a forced close", async () => {
+    const { driver, closed } = stubDriver({ pages: [page("A")] });
+    for (const bad of ["", " ", true, null, 5]) {
+      await expect(closePage(driver, { target: "A", ifUntouched: bad as never })).rejects.toThrow(/must be the documentId/);
+    }
+    await expect(closePage(driver, { target: "A", ifUntouched: "DOC", respectBeforeUnload: false })).rejects.toThrow(/always respects beforeunload/);
+    await expect(closePage(driver, { target: "A", ifUntouched: "DOC" })).rejects.toThrow(/not supported on Firefox/);
+    expect(closed).toEqual([]);
+  });
+
   test("close_page frees the lease of the tab it closed", async () => {
     const { driver, closed } = stubDriver({ pages: [page("A")] });
     const { token } = await claimLease("chrome", "A", { label: "agent-one" });

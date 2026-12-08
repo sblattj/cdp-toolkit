@@ -1,0 +1,216 @@
+/** Run with: CHROME_BIN=... bash test/guarded-close-smoke.sh untouched-close-smoke */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { BASE, listTargets, openBrowser } from "../src/client.ts";
+import { TOOLS } from "../src/index.ts";
+import { readOrigin } from "../src/origins.ts";
+
+declare const Bun: {
+  serve(opts: { hostname: string; port: number; fetch(req: Request): Response | Promise<Response> }): { port: number; stop(): void };
+};
+
+assert.match(BASE, /^http:\/\/127\.0\.0\.1:\d+$/);
+assert.notEqual(new URL(BASE).port, "9222");
+assert.ok(process.env.CDP_ARTIFACT_DIR && process.env.CDP_STATE_DIR, "Run via guarded-close-smoke.sh");
+
+// A controlled input: the page copies every edit into the default, so the form check alone misses it.
+const APP = `<!doctype html><title>app</title><input id=i><button id=b>b</button><input id=f type=file><script>
+  i.oninput = () => i.setAttribute("value", i.value); addEventListener("beforeunload", () => {});</script>`;
+const pages: Record<string, string> = {
+  app: APP,
+  prefilled: "<!doctype html><input value=text>",
+  editor: "<!doctype html><div contenteditable>x</div>",
+  frame: "<!doctype html><iframe src=/app></iframe>",
+};
+const fixture = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  fetch: (req) => new Response(pages[new URL(req.url).pathname.slice(1)] ?? APP, { headers: { "content-type": "text/html" } }),
+});
+const at = (name: string) => `http://127.0.0.1:${fixture.port}/${name}`;
+
+type Closed = { closed: string; success: boolean; status?: string; reason?: string };
+const env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined));
+const server = fileURLToPath(new URL("../src/mcp.ts", import.meta.url));
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const client = new Client({ name: "untouched-close-smoke", version: "0" });
+await client.connect(new StdioClientTransport({ command: process.execPath, args: [server], env }));
+async function call<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const res = await client.callTool({ name, arguments: args }) as { content: Array<{ text: string }>; isError?: boolean };
+  if (res.isError) throw new Error(res.content[0]!.text);
+  return JSON.parse(res.content[0]!.text) as T;
+}
+const pass = (what: string) => console.log(`PASS ${what}`);
+const alive = async (id: string) => (await listTargets()).some((t) => t.id === id);
+const open = async (name = "app") => {
+  const { targetId } = await call<{ targetId: string }>("new_page", { url: at(name) });
+  await delay(300);
+  return targetId;
+};
+const inspect = async (target: string) => {
+  for (let retry = 1; ; retry++) {
+    const { documentId, unknown } = await call<{ documentId: string | null; unknown: unknown[] }>("inspect_page_close_state", { target });
+    if (documentId !== null) return documentId;
+    assert.ok(retry <= 3, `inspection: ${JSON.stringify(unknown)}`);
+    console.log(`RETRY ${retry} inspection ran out of time`);
+  }
+};
+
+async function kept(what: string, id: string, documentId: string, reason: RegExp): Promise<void> {
+  const res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+  assert.equal(res.success, false, what);
+  assert.equal(res.status, "kept", `${what}: ${JSON.stringify(res)}`);
+  assert.match(res.reason ?? "", reason, what);
+  assert.ok(await alive(id), `${what}: still open`);
+  pass(`kept: ${what} (${res.reason})`);
+  await call("close_page", { target: id });
+}
+async function closes(what: string, id: string, documentId: string): Promise<void> {
+  let res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+  // On a busy machine the inspection can run out of time, which keeps the tab. Only that is retried.
+  for (let retry = 1; retry <= 2 && res.reason?.startsWith("Could not be determined"); retry++) {
+    console.log(`RETRY ${retry} ${what}: ${res.reason.slice(0, 120)}`);
+    res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+  }
+  assert.equal(res.success, true, `${what}: ${JSON.stringify(res)}`);
+  assert.equal(await alive(id), false, `${what}: gone`);
+  pass(`closed: ${what}`);
+}
+
+try {
+  // No helper yet, so nothing can say which tab is active.
+  const early = await open();
+  await kept("active tab unknown without the helper", early, await inspect(early), /active/);
+  await call("list_tab_groups", { includeUngrouped: true }); // installs the helper
+
+  let documentId: string;
+  let id = await open();
+  await closes("an untouched scripted page with an unload listener", id, await inspect(id));
+
+  id = await open();
+  await call("take_snapshot", { target: id });
+  await call("take_screenshot", { target: id });
+  await call("navigate_page", { target: id, url: at("two") });
+  await closes("a page that was only read and navigated", id, await inspect(id));
+
+  id = await open();
+  const lib = await inspect(id);
+  assert.equal((await TOOLS.close_page({ target: id, ifUntouched: lib }) as Closed).success, true);
+  pass("closed: library call");
+  id = await open();
+  const viaCli = JSON.parse(execFileSync(process.execPath, [cli, "close_page", "--target", id, "--ifUntouched", await inspect(id)], { env, encoding: "utf8" })) as Closed;
+  assert.equal(viaCli.success, true, JSON.stringify(viaCli));
+  pass("closed: CLI call");
+  id = await open();
+  const gate = await call<Closed>("call_tool", { name: "close_page", arguments: { target: id, ifUntouched: await inspect(id) } });
+  assert.equal(gate.success, true, JSON.stringify(gate));
+  pass("closed: through call_tool");
+
+  const helper = async () => (await listTargets()).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"));
+  id = await open();
+  documentId = await inspect(id);
+  const running = await helper();
+  assert.ok(running, "the helper runs before it is stopped");
+  const stopper = await openBrowser();
+  await stopper.send("Target.closeTarget", { targetId: running.id });
+  stopper.close();
+  for (let i = 0; i < 40 && await helper(); i++) await delay(50);
+  assert.equal(await helper(), undefined, "the helper is asleep");
+  const asleep = await call<{ active: unknown }>("inspect_page_close_state", { target: id });
+  assert.equal(asleep.active, "unknown", "the inspection alone does not wake it");
+  await closes("with the helper asleep at the start", id, documentId);
+
+  const tools: Array<[string, Record<string, unknown>]> = [
+    ["click", { selector: "#b" }],
+    ["fill", { selector: "#i", value: "typed" }],
+    ["type_text", { selector: "#i", text: "typed" }],
+    ["press_key", { key: "a" }],
+    ["hover", { selector: "#b" }],
+    ["upload_file", { selector: "#f", files: [cli] }],
+    ["evaluate_script", { expression: "window.draft = 'only in memory'" }],
+    ["navigate_page", { url: "javascript:void(window.draft='x')" }],
+  ];
+  for (const [tool, args] of tools) {
+    id = await open();
+    const documentId = await inspect(id);
+    await call(tool, { target: id, ...args }).catch((error: Error) => console.log(`note ${tool}: ${error.message.slice(0, 120)}`));
+    await kept(`after ${tool}`, id, documentId, /tool that may change/);
+  }
+
+  id = await open();
+  const stale = await inspect(id);
+  await call("navigate_page", { target: id, reload: true });
+  await kept("another document", id, stale, /no longer shows/);
+
+  for (const [name, reason] of [["prefilled", /holds text/], ["editor", /editor/], ["frame", /embedded-document/]] as const) {
+    id = await open(name);
+    await kept(name, id, await inspect(id), reason);
+  }
+
+  // Another debugger client: no record, so the browser's own signals have to catch it.
+  id = await open();
+  documentId = await inspect(id);
+  await withRaw(id, async (send) => {
+    await send("Runtime.evaluate", { expression: "i.focus()" });
+    for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "a", text: type === "keyDown" ? "a" : undefined });
+    await send("Runtime.evaluate", { expression: "i.value = ''; i.oninput()" });
+  });
+  assert.equal((await readOrigin("chrome", id))?.untouched, true);
+  await kept("input from another client, field empty again", id, documentId, /on screen or received input/);
+
+  id = await open();
+  documentId = await inspect(id);
+  await withRaw(id, (send) => send("Runtime.evaluate", { expression: "i.value = 'x'; i.oninput()" }));
+  assert.equal((await readOrigin("chrome", id))?.untouched, true);
+  await kept("controlled field filled by another client", id, documentId, /holds text/);
+
+  const browser = await openBrowser();
+  id = await open();
+  documentId = await inspect(id);
+  await browser.send("Target.activateTarget", { targetId: id });
+  await delay(300);
+  await kept("the active tab", id, documentId, /active tab/);
+
+  id = await open();
+  documentId = await inspect(id);
+  await browser.send("Target.activateTarget", { targetId: id });
+  await delay(300);
+  const other = await open();
+  await browser.send("Target.activateTarget", { targetId: other });
+  await delay(300);
+  await kept("a tab that was on screen once", id, documentId, /on screen/);
+
+  const { targetId: foreign } = await browser.send<{ targetId: string }>("Target.createTarget", { url: at("app"), background: true });
+  await delay(300);
+  await kept("a tab the toolkit did not open", foreign, await inspect(foreign), /no record/);
+  browser.close();
+
+  // The page changes after the full inspection and before the close.
+  id = await open();
+  documentId = await inspect(id);
+  const { closeRespectingBeforeUnload } = await import("../src/cdp/guardedClose.ts");
+  const { whyKept, whyKeptNow } = await import("../src/cdp/untouchedClose.ts");
+  assert.equal(await whyKept(id, documentId), undefined);
+  await withRaw(id, (send) => send("Runtime.evaluate", { expression: "i.value = 'late'; i.oninput()" }));
+  const late = await closeRespectingBeforeUnload(id, (send) => whyKeptNow(send, id, documentId));
+  assert.deepEqual(late, { success: false, status: "kept", reason: "A text field on the page holds text." });
+  assert.ok(await alive(id));
+  pass("kept: a change between the inspection and the close");
+} finally {
+  await client.close();
+  fixture.stop();
+}
+
+/** A debugger session that goes around the toolkit's gate, as another client would. */
+async function withRaw(targetId: string, fn: (send: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => Promise<unknown>): Promise<void> {
+  const conn = await openBrowser();
+  try {
+    const { sessionId } = await conn.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+    await fn((method, params = {}) => conn.send(method, params, { sessionId }));
+  } finally {
+    conn.close();
+  }
+}

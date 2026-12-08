@@ -88,10 +88,10 @@ export interface WorkerStartAttempt {
  * so both `worker:<extension-id>` (which appears in both) and
  * `worker:background.js` (which appears only in the scriptURL) resolve.
  */
-export async function requestWorkerStart(needle: string): Promise<WorkerStartAttempt> {
+export async function requestWorkerStart(needle: string, hostId?: string): Promise<WorkerStartAttempt> {
   const conn = await openBrowser();
   try {
-    const host = (await listTargets()).find((t) => t.type === "page");
+    const host = (await listTargets()).find((t) => t.type === "page" && (hostId === undefined || t.id === hostId));
     if (!host) throw new CdpError(NO_HOST_PAGE_MESSAGE);
     const { sessionId } = await conn.send<{ sessionId?: string }>("Target.attachToTarget", {
       targetId: host.id,
