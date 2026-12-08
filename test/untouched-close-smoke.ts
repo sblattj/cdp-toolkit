@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { BASE, listTargets, openBrowser } from "../src/client.ts";
 import { TOOLS } from "../src/index.ts";
-import { mayBeUsed } from "../src/useMarks.ts";
+import { isUnused } from "../src/useMarks.ts";
 
 declare const Bun: {
   serve(opts: { hostname: string; port: number; fetch(req: Request): Response | Promise<Response> }): { port: number; stop(): void };
@@ -174,13 +174,13 @@ try {
     for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "a", text: type === "keyDown" ? "a" : undefined });
     await send("Runtime.evaluate", { expression: "i.value = ''; i.oninput()" });
   });
-  assert.equal(await mayBeUsed(id), false);
+  assert.equal(await isUnused(id), true);
   await kept("input from another client, field empty again", id, documentId, /on screen or received input/);
 
   id = await open();
   documentId = await inspect(id);
   await withRaw(id, (send) => send("Runtime.evaluate", { expression: "i.value = 'x'; i.oninput()" }));
-  assert.equal(await mayBeUsed(id), false);
+  assert.equal(await isUnused(id), true);
   await kept("controlled field filled by another client", id, documentId, /holds text/);
 
   const browser = await openBrowser();

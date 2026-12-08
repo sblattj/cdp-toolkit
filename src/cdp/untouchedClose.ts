@@ -6,7 +6,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { chromeLeaseBackend } from "../leases.ts";
 import { readOrigin } from "../origins.ts";
-import { mayBeUsed } from "../useMarks.ts";
+import { isUnused } from "../useMarks.ts";
 import { openPage } from "../client.ts";
 import { activeTab, inspectForClose, readPageState, type PageState } from "../tools/inspect-page-close-state.ts";
 import { HELPER_EXTENSION_ID, liveTabGroupsHelper } from "../tools/tab-groups.ts";
@@ -23,16 +23,20 @@ const OTHER_DOCUMENT = "The tab no longer shows the inspected document.";
 
 const ACTIVE = "The tab is the active tab in its window.";
 
-/** The use mark is read last, so a tool that starts during this check still counts. */
+const USED = "A tool that may change the page has run on this tab, or the proof that none has is gone.";
+
+/** The proof is read last, so a tool that starts during this check still counts. */
 async function recordReason(targetId: string, documentId: string): Promise<string | undefined> {
   const origin = await readOrigin(chromeLeaseBackend(), targetId);
   if (origin?.keptWhy === "shown") return "The tab was opened or shown for a person.";
   if (origin?.kept) return "The tab was released to stay open.";
-  if (origin && await mayBeUsed(targetId)) return "A tool that may change the page has run on this tab.";
-  if (!origin || origin.firstDocument === undefined) return "There is no record that this toolkit opened the tab and tracked changes to it.";
+  if (!origin || origin.firstDocument === undefined) {
+    return "There is no record that this toolkit opened the tab and that no tool that may change the page has run on it.";
+  }
+  if (!(await isUnused(targetId))) return USED;
   if (typeof origin.firstDocument !== "string") return "The first document in the tab is not recorded yet.";
   if (origin.firstDocument !== documentId) return "The tab has navigated since it was opened.";
-  return await mayBeUsed(targetId) ? "A tool that may change the page has run on this tab." : undefined;
+  return await isUnused(targetId) ? undefined : USED;
 }
 
 function pageReason(state: PageState | undefined): string | undefined {

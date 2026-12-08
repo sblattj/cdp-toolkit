@@ -1,5 +1,5 @@
 /**
- * Which tools may change a page, for the use marks in useMarks.ts.
+ * Which tools may change a page, for useMarks.ts.
  *
  * close_page {ifUntouched} closes a tab only if no tool that may change the page has run on it. The
  * browser can't answer that: page code run through evaluate_script can fill a field without user

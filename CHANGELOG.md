@@ -13,7 +13,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- **A tool can be refused when its use of a tab can't be recorded (#34).** On Chromium, a tool that may change a page now first writes a small file for that tab in `CDP_ARTIFACT_DIR`. If that fails (read-only directory, full disk, sandbox) and the tab is one this version opened and nothing has used yet, the tool doesn't run. The error names the file and says to make the directory readable and writable and call again. Other tabs, and tools that only read, work as before.
+- **A tool can be refused when its use of a tab can't be recorded (#34).** On Chromium, a tool that may change a page now first deletes the small file in `CDP_ARTIFACT_DIR` that says the tab is unused. If that fails (read-only directory, sandbox) and the tab is one this version opened and nothing has used yet, the tool doesn't run. The error names the file and says to make the directory readable and writable and call again. Other tabs, and tools that only read, work as before.
 
 ## [3.14.0] - 2026-12-07
 

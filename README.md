@@ -561,7 +561,9 @@ A tab whose first document can't be identified stays open too, for example a pag
 
 A tool run in a frame counts for the tab it is in. A tool run in a worker, or in a frame whose tab is unknown, counts for every tab tracked at that moment.
 
-Use is recorded in a file per tab in `CDP_ARTIFACT_DIR`, before the tool runs. If that file can't be written for a tab that is still tracked as untouched, the tool is refused before it does anything. The error names the file and says what to fix. Tools on other tabs run as before.
+A tab the toolkit opens gets a small file in `CDP_ARTIFACT_DIR` that says it is unused. A tool that may change the page deletes it before it runs, and without it the tab stays open. So a lost file, for example after a temp cleanup, never closes a tab. If the file can't be deleted, the tool is refused before it does anything. The error names the file and says what to fix. Tools on other tabs run as before.
+
+A tool used on a tab without such a record, while another tab is being opened, can make that new tab stay open too.
 
 Some use isn't recorded. Don't use `ifUntouched` on tabs that any of these may also change:
 

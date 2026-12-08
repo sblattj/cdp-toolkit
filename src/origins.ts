@@ -218,8 +218,8 @@ export async function updateOrigin(
  * Record that a tab is being left open on purpose. Call it BEFORE showing or releasing the tab, so a
  * process killed in between leaves kept:true behind, never a wanted tab marked as a leftover. If the
  * change cannot be written the record is deleted instead: the tab then reads as unknown, which is
- * also left open. The use mark goes first: it holds for a tab this toolkit did not open and however
- * the caller named the browser. Throws only UseMarkError, before anything happened to the tab.
+ * also left open. The proof that the tab is unused goes first: that holds however the caller named the
+ * browser. Throws only UseMarkError, before anything happened to the tab.
  */
 export async function markKept(backend: LeaseBackend, targetId: string, why: KeptWhy): Promise<void> {
   // A popup's record may still be on its way to disk; marking before it lands would be lost.
@@ -421,17 +421,18 @@ export async function newTrackedPage(
     page = await driver.newPage(opts.url, { focus: opts.focus === true && !focusDenied() });
   } catch (e) {
     slot.cancel();
-    await opened?.();
+    await opened?.done();
     throw e;
   }
   slot.commit(page.id);
+  await opened?.unused(page.id); // before the record: useMarks.ts relies on the order
   // Meant for the person even when CDP_DENY_FOCUS kept it in the background.
   await recordOrigin(backend, page.id, {
     label: opts.label,
     ...(opts.focus === true ? { keptWhy: "shown" as const } : {}),
     track,
   });
-  if (opened) finishTracking(driver, backend, page.id, await opened());
+  if (opened) finishTracking(driver, backend, page.id, await opened.done());
   // A hidden tab is in no window, so it has no tab strip to be grouped in.
   if (page.hidden !== true) scheduleGrouping(backend, page.id);
   return page;

@@ -3,7 +3,7 @@
  * Run with: CHROME_BIN=... bash test/guarded-close-smoke.sh untouched-close-used-smoke */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -236,6 +236,30 @@ const cases: Record<string, () => Promise<void>> = {
     await verdict("second document used, then back to the first", id, "kept", MOVED);
   },
 
+  // 6. A temp cleanup can take any of the toolkit's files and leave the others.
+  async "one of its files was cleaned up"() {
+    const filesOf = (id: string) => readdirSync(DIR!).filter((f) => f.includes(id)).sort();
+    const lose = async (what: string, use: boolean) => {
+      for (let i = 0, count = 1; i < count; i++) {
+        const id = await open();
+        if (use) await call("evaluate_script", { target: id, expression: "window.draft = 'x'" });
+        const files = filesOf(id);
+        count = files.length;
+        assert.ok(count, "the tab has files");
+        const old = new Date(Date.now() - 4 * 86_400_000);
+        for (const f of files) utimesSync(join(DIR!, f), old, old);
+        await call("list_pages");
+        unlinkSync(join(DIR!, files[i]!));
+        await verdict(`${what}, then only ${files[i]!.replace(id, "<id>")} was lost`, id, "kept");
+      }
+    };
+    await lose("used", true);
+    await lose("not used", false);
+    const id = await open();
+    for (const f of filesOf(id)) utimesSync(join(DIR!, f), new Date(Date.now() - 4 * 86_400_000), new Date(Date.now() - 4 * 86_400_000));
+    await verdict("control, old files and none lost", id, "closed");
+  },
+
   async "released to stay open"() {
     const { targetId: id, lease } = await call<{ targetId: string; lease: string }>("new_page", { url: at("app"), claim: true });
     await delay(600);
@@ -258,7 +282,7 @@ async function refusedOrKept(what: string, id: string, r: { status: number | nul
   const draft = await read(id, "draft");
   console.log(`note ${what}: exit ${r.status}, draft=${JSON.stringify(draft)}, ${r.text.slice(0, 260)}`);
   if (draft === "x") return verdict(what, id, "kept", USED);
-  check(`refused: ${what}`, r.status !== 0 && /Not run: .*touched-.*Make .* writable/s.test(r.text), r);
+  check(`refused: ${what}`, r.status !== 0 && /Not run: .*(touched|unused)-.*Make .* writable/s.test(r.text), r);
   await verdict(`control after "${what}", the tool never ran`, id, "closed");
 }
 
