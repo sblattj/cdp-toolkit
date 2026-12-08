@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in beforeunload handling for `close_page`.** Fixes #31. On Chromium, `respectBeforeUnload:true` requests a normal page close, dismisses a beforeunload prompt to keep the tab open, and reports success only after confirming the target is gone. A close that may still finish in Chromium is reported as `unconfirmed` with the lease retained. Firefox rejects the option.
+
+- **Read-only page-close inspection on Chromium.** Fixes #32. `inspect_page_close_state` reports document identity, browser tab activation when available, embedded documents, author-closed shadow DOM, editors, scripts in the DOM, and Window unload listeners. Incomplete observations carry explicit reasons.
+
 ## [3.13.0] - 2026-12-06
 
 ### Added

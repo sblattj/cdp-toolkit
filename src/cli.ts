@@ -27,7 +27,7 @@
 import { TOOLS, TOOL_NAMES, type ToolName } from "./index.ts";
 import { resolveBackend, stripBrowserFlag, stripConnectFlag, startFirefoxSession } from "./backend.ts";
 import { toolAvailability } from "./capabilities.ts";
-import { FIREFOX_TOOLS } from "./firefox-tools.ts";
+import { assertFirefoxToolArgs, FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, withLeaseScope } from "./leases.ts";
 import { groupingSettled } from "./tabGrouping.ts";
 import { withToolName } from "./agent-grid/activity.ts";
@@ -384,6 +384,7 @@ async function main(): Promise<number> {
       emit(process.stderr, `${JSON.stringify({ error: `tool '${tool}' has no Firefox implementation wired` })}\n`);
       return 1;
     }
+    assertFirefoxToolArgs(tool, parsed.args);
     const session = await startFirefoxSession({ endpoint });
     try {
       const result = await neutralFn(session.driver, parsed.args as never);

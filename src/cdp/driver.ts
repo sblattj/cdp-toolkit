@@ -7,6 +7,7 @@
  */
 import { CdpConnection, CdpError, listTargets, openBrowser, openPage, resolveTarget, type PageConnection } from "../client.ts";
 import { openSession } from "./session.ts";
+import { closeRespectingBeforeUnload } from "./guardedClose.ts";
 import { keepFrontApp } from "../frontApp.ts";
 import type { Target, TargetSelector } from "../types.ts";
 import { chromeLeaseBackend, isLongLivedProcess, LeaseConflictError } from "../leases.ts";
@@ -25,7 +26,7 @@ import { resolveWorkerSelector } from "./workers.ts";
 import { buildFulfillParams, effectiveAction, selectRule } from "../tools/network_mock.ts";
 import {
   LEGACY_NUMERIC_UID, interpolatePoints, clearViewportRecord, readViewportRecord, renderRestoreFailureNote, writeViewportRecord,
-  type BrowserCookie, type BrowserDriver, type Capability, type DeleteCookiesFilter, type HandledDialogInfo, type DriverError, type DriverErrorCode, type DriverEvent,
+  type BrowserCookie, type BrowserDriver, type GuardedCloseResult, type Capability, type DeleteCookiesFilter, type HandledDialogInfo, type DriverError, type DriverErrorCode, type DriverEvent,
   type SetCookieParams,
   type DragDestination, type DragOptions,
   type DriverUid, type ElementLocator, type EmulationOptions, type InterceptRule, type KeyPress, type LifetimeModel, type MouseButtonOptions,
@@ -774,7 +775,7 @@ const CDP_CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "snapshot.accessibilityTree", "input.insertTextAtomic", "locate.text", "locate.xpath",
   "capture.screencast", "input.raw", "input.modifierClick", "input.html5Drag", "emulate.focus",
   "browser.downloads", "browser.permissions", "browser.tabGroups", "worker.targets", "frame.targets",
-  "runtime.contexts",
+  "runtime.contexts", "page.closeInspection",
 ]);
 /* ---------------------------------- PageDriver ---------------------------------- */
 class CdpPageDriver implements PageDriver {
@@ -2117,6 +2118,12 @@ class CdpBrowserDriver implements BrowserDriver {
       if (res.success !== false) beaconSessions.drop(beaconKey(id));
       return { success: res.success ?? true };
     });
+  }
+  async closePageRespectingBeforeUnload(id: string): Promise<GuardedCloseResult> {
+    const close = () => closeRespectingBeforeUnload(id);
+    const result = await (hiddenOwnerOf(id) ? close() : keepFrontApp(close));
+    if (result.success) beaconSessions.drop(beaconKey(id));
+    return result;
   }
   /**
    * On a hidden tab this REVEALS rather than activates: Target.activateTarget and

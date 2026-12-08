@@ -25,10 +25,18 @@ export const TOOL_DOCS: Record<string, ToolDoc> = {
     }
   },
   "close_page": {
-    "description": "Close a page target via Target.closeTarget. Requires an explicit, resolvable target; errors rather than guessing when the selector matches nothing. A hidden tab (CDP_HIDDEN_TABS) is closed over the connection that keeps it alive, and closing it never brings the browser forward.",
+    "description": "Close an explicit page target. The default force-closes via Target.closeTarget (browsingContext.close on Firefox). On Chromium, respectBeforeUnload:true uses Page.close after a responsiveness check and reports success only when the exact target disappears. A beforeunload prompt is dismissed to stay on the page. An unresolved dialog or refusal returns success:false with a reason and keeps the lease. status:unconfirmed means Chromium may still finish an issued close. Check whether the target still exists before acting on it.",
     "params": {
       "lease": "Lease token from claim_page. Omit for a tab this process holds; required for a tab held by another process or one claimed explicitly. Auto-acquired under CDP_REQUIRE_LEASE (then pass target, not lease). See server instructions.",
-      "target": "Page selector: 'active' (default), 'index:N', 'url:<substr>', 'title:<substr>', 'label:<name>', or a 32-hex '<targetId>'. Prefix any of these with 'endpoint:<name>/' for a named CDP endpoint (Chrome only). Grammar: see server instructions."
+      "target": "Required page selector: 'active', 'index:N', 'url:<substr>', 'title:<substr>', 'label:<name>', or a 32-hex '<targetId>'. Prefix any of these with 'endpoint:<name>/' for a named CDP endpoint (Chromium only).",
+      "respectBeforeUnload": "Default false. Chromium only; Firefox rejects true. Chromium can show a beforeunload prompt only after trusted interaction with the page, so this option does not establish that a tab has no unsaved input."
+    }
+  },
+  "inspect_page_close_state": {
+    "description": "Inspect one Chromium tab through its normal lease gate and return {targetId,documentId,active,blockers,unknown}. Blockers report author-closed shadow roots, embedded documents, editors, observed page scripts and Window unload listeners. It returns no URLs, page text, input values or listener source. Browser activation can be unknown if the tab-group helper is idle or absent. The tool does not install or wake it. The bounded read may show a browser debugging banner on some transports and detaches when done. Observations describe the current document only.",
+    "params": {
+      "target": "Required page selector or target ID. Use the exact target ID to correlate observations.",
+      "lease": "Lease token when required. Under CDP_REQUIRE_LEASE, omission acquires or reuses the ordinary per-process lease."
     }
   },
   "select_page": {

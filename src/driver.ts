@@ -158,6 +158,7 @@ export type Capability =
   | "browser.tabGroups" // list/create/remove tab groups through a helper extension (list_tab_groups, group_tabs, ungroup_tabs); Chrome only, BiDi cannot reach an extension background context
   | "worker.targets" // address a service/shared worker as a target ("worker:<substr>"), incl. waking an evicted MV3 worker; Chrome only
   | "frame.targets" // address an out-of-process (cross-origin) iframe as a target ("frame:<substr>"); Chrome only — same-site iframes are not targets at all
+  | "page.closeInspection" // native DOM and Window listener inspection
   | "runtime.contexts"; // list and pick execution contexts INSIDE a target (nested same-process frames, late contexts: issue #12); Chrome only
 
 /**
@@ -186,6 +187,7 @@ export const REQUIRED_CAPABILITIES: Partial<Record<ToolName, readonly Capability
   group_tabs: ["browser.tabGroups"],
   ungroup_tabs: ["browser.tabGroups"],
   list_contexts: ["runtime.contexts"],
+  inspect_page_close_state: ["page.closeInspection"],
 } as const;
 
 /* --------------------------------- errors --------------------------------- */
@@ -776,6 +778,9 @@ export type LifetimeModel = "per-call" | "session";
  */
 export type TextInputPath = "trusted" | "execCommand" | "setter" | "skipped";
 
+export type GuardedCloseStatus = "not-requested" | "canceled" | "dialog" | "unconfirmed";
+export type GuardedCloseResult = { success: true } | { success: false; status: GuardedCloseStatus; reason: string };
+
 /** Browser-scoped operations. One per browser process. */
 export interface BrowserDriver {
   /** Uid scheme tag owned by this driver, e.g. "cdp" or "bidi". */
@@ -794,6 +799,8 @@ export interface BrowserDriver {
   /** success mirrors the underlying protocol's own success signal when it has one (CDP's
    *  Target.closeTarget); a driver without such a signal reports true once close resolves. */
   closePage(id: string): Promise<{ success: boolean }>;
+  /** For backends that can observe and decline beforeunload dialogs. The id is already lease-checked. */
+  closePageRespectingBeforeUnload?(id: string): Promise<GuardedCloseResult>;
   /** Bring a page to the front: takes the user's active tab and window focus. Only an explicit
    *  opt-in may call this (select_page with focus:true); nothing calls it implicitly. */
   activatePage(id: string): Promise<PageInfo>;

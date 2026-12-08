@@ -8,7 +8,7 @@
  */
 import type { BrowserDriver } from "./driver.ts";
 import type { ToolName } from "./index.ts";
-import { SHARED_TOOLS } from "./shared-tools.ts";
+import { GUARDED_CLOSE_FIREFOX_MESSAGE, SHARED_TOOLS } from "./shared-tools.ts";
 import { BIDI_ONLY_TOOLS } from "./bidi-tools.ts";
 import { LEASE_TOOLS } from "./leases-tools.ts";
 import { BIDI_BROWSER_TOOLS } from "./bidi-browser-tools.ts";
@@ -21,3 +21,10 @@ export const FIREFOX_TOOLS: Partial<Record<ToolName, (driver: BrowserDriver, arg
   ...BIDI_BROWSER_TOOLS,
   extract_page: extractPage,
 };
+
+/** Refuse unsupported options before starting or attaching to a browser session. */
+export function assertFirefoxToolArgs(tool: string, args: unknown): void {
+  if (tool === "close_page" && (args as { respectBeforeUnload?: unknown } | undefined)?.respectBeforeUnload === true) {
+    throw new Error(GUARDED_CLOSE_FIREFOX_MESSAGE);
+  }
+}

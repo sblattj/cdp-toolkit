@@ -373,8 +373,8 @@ export function validateUngroupTabsArgs(a: UngroupTabsArgs): void {
 const SW_URL_PREFIX = `chrome-extension://${HELPER_EXTENSION_ID}/`;
 const WORKER_WAIT_MS = 5_000;
 
-async function helperWorker(): Promise<{ id: string } | undefined> {
-  return (await listTargets()).find((t) => t.type === "service_worker" && t.url.startsWith(SW_URL_PREFIX));
+export async function liveTabGroupsHelper(signal?: AbortSignal): Promise<{ id: string } | undefined> {
+  return (await listTargets(signal)).find((t) => t.type === "service_worker" && t.url.startsWith(SW_URL_PREFIX));
 }
 
 /** Write the helper files, rewriting only what differs (a stale helper from an older toolkit is replaced). */
@@ -411,7 +411,7 @@ async function evalIn(workerId: string, expression: string): Promise<unknown> {
  * fresh install (or reload) through Extensions.loadUnpacked.
  */
 async function currentHelperWorker(): Promise<string | undefined> {
-  const w = await helperWorker();
+  const w = await liveTabGroupsHelper();
   if (!w) return undefined;
   const v = await evalIn(w.id, "self.cdpToolkitTabGroups && self.cdpToolkitTabGroups.version").catch(() => undefined);
   return v === HELPER_VERSION ? w.id : undefined;

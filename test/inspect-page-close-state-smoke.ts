@@ -1,0 +1,237 @@
+/** Run with: CHROME_BIN=... bash test/guarded-close-smoke.sh inspect-page-close-state-smoke */
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { BASE, openBrowser, withPage } from "../src/client.ts";
+
+declare const Bun: {
+  serve(opts: { hostname: string; port: number; fetch(req: Request): Response | Promise<Response> }): { port: number; stop(): void };
+};
+
+assert.match(BASE, /^http:\/\/127\.0\.0\.1:\d+$/);
+assert.notEqual(new URL(BASE).port, "9222");
+assert.ok(process.env.CDP_ARTIFACT_DIR && process.env.CDP_STATE_DIR, "Run via guarded-close-smoke.sh");
+
+function interactivePdf(): string {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /NeedAppearances true /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 500 500] /Annots [5 0 R] >>",
+    "<< /Length 0 >>\nstream\n\nendstream",
+    "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /V () /DA (/Helv 12 Tf 0 g) /Rect [10 400 250 430] /P 3 0 R /F 4 >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let body = "%PDF-1.4\n";
+  const offsets = objects.map((object, index) => {
+    const offset = body.length;
+    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return String(offset).padStart(10, "0") + " 00000 n \n";
+  });
+  return body + `xref\n0 7\n0000000000 65535 f \n${offsets.join("")}trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n${body.length}\n%%EOF\n`;
+}
+
+const fixtures: Record<string, { html: string; blockers: string[] }> = {
+  article: { html: "<article><h1>Article</h1><p>Static content</p></article>", blockers: [] },
+  search: { html: "<form><input type=search><button>Search</button></form><main><a href=/article>Result</a></main>", blockers: [] },
+  form: { html: "<input id=input value=original>", blockers: [] },
+  app: { html: '<main id="app"></main><script>document.querySelector("#app").textContent = "Application"</script>', blockers: ["scripted-page"] },
+  pdf: { html: "", blockers: ["embedded-document"] },
+  shadow: { html: "<section><template shadowrootmode=closed><input value=private></template></section>", blockers: ["author-closed-shadow"] },
+  frame: { html: "<iframe src=/article></iframe>", blockers: ["embedded-document"] },
+  editor: { html: "<div contenteditable>Draft</div>", blockers: ["editor"] },
+  detached: { html: '<script>addEventListener("beforeunload", e => e.preventDefault()); document.currentScript.remove()</script>', blockers: ["unload-listener"] },
+};
+
+const fixture = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: (req) => {
+    const name = new URL(req.url).pathname.slice(1);
+    if (name === "pdf") return new Response(interactivePdf(), { headers: { "content-type": "application/pdf" } });
+    return new Response(`<!doctype html><title>Fixture</title>${fixtures[name]?.html ?? ""}`, {
+      headers: { "content-type": "text/html" },
+    });
+  },
+});
+const url = (name: string) => `http://127.0.0.1:${fixture.port}/${name}`;
+const client = new Client({ name: "inspect-page-close-state-smoke", version: "0.0.0" });
+const mcp = fileURLToPath(new URL("../src/mcp.ts", import.meta.url));
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+const INSPECT = "inspect_page_close_state";
+
+type Inspection = {
+  targetId: string | null; documentId: string | null; active: boolean | "unknown";
+  blockers: string[]; unknown: Array<{ field: string; reason: string }>;
+};
+type Tab = { targetId: string; lease?: string };
+
+async function call<T>(name: string, args: Record<string, unknown>): Promise<T> {
+  const res = await client.callTool({ name, arguments: args }) as { isError?: boolean; content: Array<{ text: string }> };
+  assert.ok(!res.isError, JSON.stringify(res.content));
+  return JSON.parse(res.content.map(({ text }) => text).join("")) as T;
+}
+
+async function open(name: string, claim = false): Promise<Tab> {
+  const tab = await call<Tab>("new_page", { claim, url: url(name) });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const state = await evaluate<[string, string]>(tab, "[location.href, document.readyState]").catch(() => undefined);
+    if (state?.[0] === url(name) && state[1] === "complete") return tab;
+    await delay(50);
+  }
+  throw new Error("Fixture did not finish loading: " + name);
+}
+
+const inspect = (tab: Tab) => call<Inspection>(INSPECT, { target: tab.targetId, lease: tab.lease });
+const evaluate = <T>(tab: Tab, expression: string) => call<T>("evaluate_script", { target: tab.targetId, lease: tab.lease, expression });
+const pass = (description: string) => console.log(`PASS ${description}`);
+const isolatedVisibility = (tab: Tab) => withPage(tab.targetId, async (conn) => {
+  const { frameTree } = await conn.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree");
+  const { executionContextId } = await conn.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
+  const { result } = await conn.send<{ result: { value: string } }>("Runtime.evaluate", {
+    expression: "document.visibilityState", contextId: executionContextId, throwOnSideEffect: true, returnByValue: true,
+  });
+  return result.value;
+});
+
+try {
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [mcp], env }));
+  const article = await open("article");
+  const noHelper = await inspect(article);
+  assert.ok(noHelper.documentId);
+  assert.equal(noHelper.active, "unknown");
+  assert.deepEqual(noHelper.unknown.map(({ field }) => field), ["active"], JSON.stringify(noHelper));
+  assert.deepEqual(noHelper.blockers, []);
+  pass("without a running helper only browser activation is unknown");
+
+  await call("list_tab_groups", { includeUngrouped: true });
+  for (const [name, expected] of Object.entries(fixtures)) {
+    const tab = name === "article" ? article : await open(name, name === "form");
+    const stateExpression = "[document.documentElement.outerHTML, document.querySelector('input')?.value, history.length, document.visibilityState, navigator.userActivation.hasBeenActive, window.scrollY]";
+    const before = await evaluate<unknown>(tab, stateExpression);
+    const result = await inspect(tab);
+    assert.equal(result.targetId, tab.targetId, name);
+    assert.ok(result.documentId, name + JSON.stringify(result));
+    assert.equal(result.active, false, name + JSON.stringify(result));
+    assert.deepEqual(result.blockers, expected.blockers, name + JSON.stringify(result));
+    assert.deepEqual(result.unknown, [], name + JSON.stringify(result));
+    assert.deepEqual(await evaluate<unknown>(tab, stateExpression), before, name);
+    pass(`${name}: ${result.blockers.join(", ") || "no observed blockers"}; state unchanged`);
+    if (name === "form") {
+      const denied = await client.callTool({ name: INSPECT, arguments: { target: tab.targetId, lease: "invalid" } });
+      assert.equal(denied.isError, true);
+      assert.match(JSON.stringify(denied), /lease/i);
+      const again = await call<Inspection>("call_tool", { name: INSPECT, arguments: { target: tab.targetId, lease: tab.lease } });
+      assert.deepEqual(again, result);
+      pass("lease enforcement and call_tool use the same inspection");
+    }
+  }
+
+  const first = await inspect(article);
+  await call("navigate_page", { target: article.targetId, reload: true });
+  const fresh = JSON.parse(execFileSync(process.execPath, [cli, INSPECT, "--target", article.targetId], { env, encoding: "utf8", timeout: 4000 })) as Inspection;
+  assert.equal(fresh.targetId, first.targetId);
+  assert.ok(fresh.documentId && fresh.documentId !== first.documentId);
+  assert.deepEqual(fresh.unknown, []);
+  pass("CLI reports a new document identity after same-address reload");
+
+  const browser = await openBrowser();
+  try {
+    assert.equal(await isolatedVisibility(article), "hidden");
+    assert.equal((await inspect(article)).active, false);
+    assert.equal(await isolatedVisibility(article), "hidden");
+    pass("background tab stays hidden in an isolated world across inspection");
+
+    await browser.send("Target.activateTarget", { targetId: article.targetId });
+    assert.equal((await inspect(article)).active, true);
+    const { windowId } = await browser.send<{ windowId: number }>("Browser.getWindowForTarget", { targetId: article.targetId });
+    const front = await browser.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", newWindow: true });
+    try {
+      const frontWindow = await browser.send<{ windowId: number }>("Browser.getWindowForTarget", front);
+      assert.notEqual(frontWindow.windowId, windowId);
+      await browser.send("Target.activateTarget", front);
+      const behind = await isolatedVisibility(article);
+      assert.equal((await inspect(article)).active, true);
+      assert.equal(await isolatedVisibility(article), behind);
+      pass(`after activating a different headless window original tab stays active; isolated visibility stays ${behind}`);
+    } finally {
+      await browser.send("Target.closeTarget", front);
+    }
+
+    await browser.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "minimized" } });
+    assert.equal(await isolatedVisibility(article), "hidden");
+    assert.equal((await inspect(article)).active, true);
+    assert.equal(await isolatedVisibility(article), "hidden");
+    pass("minimized window's active tab stays hidden in the isolated world and active at browser level");
+    await browser.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
+  } finally {
+    browser.close();
+  }
+
+  const missing = await inspect({ targetId: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" });
+  assert.equal(missing.documentId, null);
+  assert.equal(missing.active, "unknown");
+  assert.equal(missing.unknown.length, 4);
+  pass("missing target reports explicit unknowns");
+
+  const deniedId = "B0000000000000000000000000000000";
+  let stallListing = false;
+  const debuggerDenied = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: async (request) => {
+      const address = new URL(request.url);
+      if (address.pathname !== "/json/list") return new Response("Debugger refused", { status: 403 });
+      if (stallListing) await delay(7_000, undefined, { signal: request.signal }).catch(() => undefined);
+      return Response.json([{
+        id: deniedId, type: "page", url: "about:blank", title: "",
+        webSocketDebuggerUrl: `ws://${address.host}/devtools/page/${deniedId}`,
+      }]);
+    },
+  });
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, [cli, INSPECT, "--target", deniedId], {
+      env: { ...env, CDP_BASE: `http://127.0.0.1:${debuggerDenied.port}` }, encoding: "utf8", timeout: 4000,
+    });
+    const result = JSON.parse(stdout) as Inspection;
+    assert.equal(result.documentId, null);
+    assert.equal(result.unknown.length, 4);
+    assert.ok(result.unknown.every(({ reason }) => reason.includes("debugger connection")));
+    pass("debugger attach refusal reports explicit unknowns");
+
+    stallListing = true;
+    const stalled = await promisify(execFile)(process.execPath, [cli, INSPECT, "--target", deniedId], {
+      env: { ...env, CDP_BASE: `http://127.0.0.1:${debuggerDenied.port}` }, encoding: "utf8", timeout: 4000,
+    });
+    const expired = JSON.parse(stalled.stdout) as Inspection;
+    assert.equal(expired.unknown.length, 4);
+    assert.ok(expired.unknown.every(({ reason }) => reason.includes("deadline")));
+    pass("CLI returns by the inspection deadline while target discovery is stalled");
+  } finally {
+    debuggerDenied.stop();
+  }
+
+  const page = await open("article");
+  await withPage(page.targetId, async (conn) => {
+    await conn.send("Page.enable");
+    const opening = conn.waitFor("Page.javascriptDialogOpening", undefined, 3_000);
+    await conn.send("Runtime.evaluate", { expression: "setTimeout(() => alert('existing dialog'), 0)" });
+    await opening;
+    try {
+      const start = Date.now();
+      const result = await inspect(page);
+      assert.equal(result.documentId, null);
+      assert.equal(result.unknown.length, 4);
+      assert.ok(Date.now() - start < 3_500);
+    } finally {
+      await conn.send("Page.handleJavaScriptDialog", { accept: false });
+    }
+    pass("modal limits inspection to unknown within the deadline and stays open for the original session");
+  });
+} finally {
+  await client.close();
+  fixture.stop();
+}

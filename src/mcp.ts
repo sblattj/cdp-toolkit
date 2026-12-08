@@ -46,7 +46,7 @@ import { disposeBrowserSession } from "./tools/browser-session.ts";
 import { disposeHiddenTabs } from "./cdp/hiddenTabs.ts";
 import { disposePopupWatchers } from "./cdp/popupWatch.ts";
 import { toolAvailability } from "./capabilities.ts";
-import { FIREFOX_TOOLS } from "./firefox-tools.ts";
+import { assertFirefoxToolArgs, FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, markLongLivedProcess, withLeaseScope } from "./leases.ts";
 import { withToolName } from "./agent-grid/activity.ts";
 import { allEndpoints, endpointConfig, ENDPOINTS_FIREFOX_MESSAGE, stripEndpointArgs, usesEndpointArgs, withEndpointScope } from "./endpoints.ts";
@@ -480,6 +480,7 @@ async function runTool(name: string, args: unknown) {
     const neutralFn = neutralDispatch[name];
     if (!neutralFn) return { content: [{ type: "text" as const, text: `unknown tool: ${name}` }], isError: true };
     try {
+      assertFirefoxToolArgs(name, args);
       const session = await getOrCreateFirefoxSession({ endpoint: FIREFOX_ENDPOINT });
       const result = await neutralFn(session.driver, args);
       return { content: [{ type: "text" as const, text: JSON.stringify(result ?? null, null, 2) }] };

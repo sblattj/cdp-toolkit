@@ -8,7 +8,7 @@ export type ToolGroup = (typeof TOOL_GROUPS)[number];
 
 export const GROUP_TOOLS: Record<ToolGroup, readonly string[]> = {
   core: [
-    "list_pages", "new_page", "close_page", "select_page", "navigate_page",
+    "list_pages", "new_page", "close_page", "inspect_page_close_state", "select_page", "navigate_page",
     "wait_for", "take_snapshot", "click", "fill", "type_text",
     "evaluate_script", "take_screenshot",
   ],
@@ -80,7 +80,7 @@ export function isListed(profile: ResolvedProfile, name: string): boolean {
  * life of the process (2.1 dropped the runtime `browser_tools` toggle, so the tool set
  * can never change as a side effect of another request — a spec MUST). Accepted
  * spellings: unset/empty or "gateway" (the 5 GATEWAY_TOOLS; the 3.0 default), "full"
- * (everything), "core" (the 12-tool everyday group), or a comma-separated list of group
+ * (everything), "core" (the 13-tool everyday group), or a comma-separated list of group
  * names, optionally including "gateway". A group list without "gateway" always includes
  * `core`, so it can never strand the basics.
  */

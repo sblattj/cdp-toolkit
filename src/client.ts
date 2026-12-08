@@ -229,10 +229,10 @@ export function resetTransportCache(): void {
   resetEndpointCache();
 }
 
-async function httpJson<T>(path: string): Promise<T> {
+async function httpJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   // Resolved PER CALL, never cached: the endpoint comes from the dispatch scope, and an
   // endpoint that was down a moment ago is simply tried again.
-  const res = await fetch(`${currentEndpoint().base}${path}`);
+  const res = await fetch(`${currentEndpoint().base}${path}`, { signal });
   if (!res.ok) throw new CdpError(`${path} -> HTTP ${res.status}`);
   return (await res.json()) as T;
 }
@@ -285,16 +285,18 @@ async function getTargetsOverBrowserWs(): Promise<Target[]> {
  * Once a transport is known it is cached, so the 404 is paid once per process
  * rather than on every listing.
  */
-export async function listTargets(): Promise<Target[]> {
+export async function listTargets(signal?: AbortSignal): Promise<Target[]> {
+  signal?.throwIfAborted();
   const base = currentEndpoint().base;
   // markHiddenTargets returns the listing untouched unless this process holds hidden tabs on this
   // endpoint (CDP_HIDDEN_TABS, see cdp/hiddenTabs.ts).
   if (knownTransports.get(base) === "browser-ws") return markHiddenTargets(base, await getTargetsOverBrowserWs());
   try {
-    const listing = await httpJson<Target[]>("/json/list");
+    const listing = await httpJson<Target[]>("/json/list", signal);
     knownTransports.set(base, "http");
     return markHiddenTargets(base, listing);
   } catch (httpError) {
+    signal?.throwIfAborted();
     // Switch only when detection says this endpoint really serves no `/json`.
     // A Chrome that does serve it can still fail one `/json/list` (restarting,
     // a timeout); its `/json/version` then answers, detection says "http", and
@@ -302,6 +304,7 @@ export async function listTargets(): Promise<Target[]> {
     // sockets for the rest of the process. Rethrow instead, so the next call
     // tries HTTP again.
     const detected = await detectEndpoint().catch(() => undefined);
+    signal?.throwIfAborted();
     if (detected?.transport !== "browser-ws") throw httpError;
     const targets = await getTargetsOverBrowserWs().catch(() => {
       // The HTTP failure is the one worth reporting: it names the endpoint the
@@ -334,9 +337,13 @@ export async function browserWsUrl(): Promise<string> {
 /** Resolve a TargetSelector to a concrete page target. See types.ts for grammar.
  *  opts.lease is for library callers; the MCP/CLI path supplies the token through
  *  the ambient lease scope instead (see leases.ts). */
-export async function resolveTarget(selector: TargetSelector, opts: { lease?: string } = {}): Promise<Target> {
-  const targets = await listTargets();
+export async function resolveTarget(selector: TargetSelector, opts: {
+  lease?: string; pageOnly?: boolean; signal?: AbortSignal;
+} = {}): Promise<Target> {
+  const targets = await listTargets(opts.signal);
   const hit = await pickTarget(targets, selector);
+  opts.signal?.throwIfAborted();
+  if (opts.pageOnly && hit.type !== "page") throw new CdpError("target is not a page");
   // WORKER TARGETS BYPASS THE LEASE GATE ENTIRELY, and that is a decision, not
   // an omission. A lease answers "who is driving this TAB", and every
   // consequence of holding one is a tab consequence: reap CLOSES an abandoned
@@ -448,12 +455,13 @@ export async function openBrowser(opts: { timeoutMs?: number } = {}): Promise<Cd
  */
 export async function openPage(
   selector: TargetSelector,
-  opts: { timeoutMs?: number; lease?: string } = {},
+  opts: { timeoutMs?: number; lease?: string; pageOnly?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ conn: PageConnection; target: Target }> {
   // resolveTarget listed first, so the transport is already known here: an
   // empty webSocketDebuggerUrl is the browser-ws listing's own marker that this
   // target has no socket to dial (see getTargetsOverBrowserWs).
-  const target = await resolveTarget(selector, { lease: opts.lease });
+  const target = await resolveTarget(selector, opts);
+  opts.signal?.throwIfAborted();
   const conn = target.webSocketDebuggerUrl
     ? await new CdpConnection(target.webSocketDebuggerUrl, opts).connect()
     : await openSession(target.id, opts);

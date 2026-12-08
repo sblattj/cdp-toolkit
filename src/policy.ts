@@ -32,6 +32,8 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
   "take_snapshot",
   // Runtime.enable + Page.getFrameTree: lists execution contexts, changes nothing (#12).
   "list_contexts",
+  // Reads the document and listener metadata. Never installs or attaches via chrome.debugger.
+  "inspect_page_close_state",
   // borderline: Page.getLayoutMetrics + Page.captureScreenshot. With `uid`/`selector` it calls
   // DOM.scrollIntoViewIfNeeded (a scroll); with renderWidth/renderHeight it applies and restores an
   // Emulation.setDeviceMetricsOverride. The latter is escalated in `escalatesToMutation`.
@@ -61,7 +63,7 @@ export const READ_TOOLS: ReadonlySet<string> = new Set([
 export const MUTATING_TOOLS: ReadonlySet<string> = new Set([
   // pages
   "new_page", // Target.createTarget
-  "close_page", // Target.closeTarget
+  "close_page", // Target.closeTarget or Page.close
   // borderline: writes the selected-state file; with focus:true also Target.activateTarget,
   // which raises the tab and takes window focus. A state change either way.
   "select_page",

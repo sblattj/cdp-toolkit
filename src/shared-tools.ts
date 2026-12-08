@@ -37,7 +37,7 @@ import { focusDenied } from "./focusPolicy.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
-  BandedCapture, BrowserCookie, BrowserDriver, Capability, DragDestination, DriverUid, ElementLocator, NavigateResult, PageDriver, PageInfo, SnapshotNode, TextInputPath,
+  BandedCapture, BrowserCookie, BrowserDriver, GuardedCloseStatus, Capability, DragDestination, DriverUid, ElementLocator, NavigateResult, PageDriver, PageInfo, SnapshotNode, TextInputPath,
 } from "./driver.ts";
 import { isTiledCapture } from "./driver.ts";
 import { stitchPngBandsToFile } from "./png.ts";
@@ -510,18 +510,32 @@ export async function newPage(
   return { targetId: p.id, url: p.url, ...hidden, lease: token, label: record.label, expiresAt: record.lastUsedAt + record.ttlMs };
 }
 
+export const GUARDED_CLOSE_FIREFOX_MESSAGE = "close_page respectBeforeUnload is not supported on Firefox (WebDriver BiDi)";
+
 export async function closePage(
   driver: BrowserDriver,
-  args: { target?: TargetSelector },
-): Promise<{ closed: string; success: boolean; leaseReleased?: boolean }> {
+  args: { target?: TargetSelector; respectBeforeUnload?: boolean },
+): Promise<{ closed: string; success: boolean; leaseReleased?: boolean; status?: GuardedCloseStatus; reason?: string }> {
   if (args.target === undefined || args.target === "") throw new SharedToolError("close_page requires an explicit target; refusing to guess which page to close");
+  if (args.respectBeforeUnload !== undefined && typeof args.respectBeforeUnload !== "boolean") {
+    throw new SharedToolError("close_page respectBeforeUnload must be a boolean");
+  }
+  const guardedClose = args.respectBeforeUnload ? driver.closePageRespectingBeforeUnload?.bind(driver) : undefined;
+  if (args.respectBeforeUnload && !guardedClose) {
+    throw new SharedToolError(GUARDED_CLOSE_FIREFOX_MESSAGE);
+  }
   const p = await resolvePage(driver, args.target);
-  const res = await driver.closePage(p.id);
+  if (guardedClose && p.type !== "page" && p.type !== "other") {
+    throw new SharedToolError("close_page respectBeforeUnload requires a browser tab");
+  }
+  const res = guardedClose ? await guardedClose(p.id) : await driver.closePage(p.id);
   // A failed close (target refused to close, or was already gone) must leave
   // the lease intact: the caller still owns a tab that never actually closed,
   // and releasing it here would let another agent claim a tab this one still
   // thinks it holds.
-  if (!res.success) return { closed: p.id, success: false, leaseReleased: false };
+  if (!res.success) {
+    return { ...(guardedClose ? res : undefined), closed: p.id, success: false, leaseReleased: false };
+  }
   // Closed: nothing left for this process to close on exit, and its cap slot is free.
   forgetOwnedTab(backendOf(driver), p.id);
   // Closing a leased tab must not leave its lease file behind waiting on the

@@ -788,8 +788,9 @@ describe("registry and manifest wiring", () => {
     // 47 after focus_emulation and click_focus_gated,
     // 48 after extract_page,
     // 51 after list_tab_groups, group_tabs and ungroup_tabs (#17),
-    // 52 after list_contexts (#12).
-    expect(TOOL_NAMES.length).toBe(52);
+    // 52 after list_contexts (#12),
+    // 53 after inspect_page_close_state (#32).
+    expect(TOOL_NAMES.length).toBe(53);
   });
 
   test("every tool has a manifest schema and vice versa", () => {
@@ -1049,6 +1050,47 @@ describe("claim_page takes over a tab that is already open", () => {
 });
 
 describe("close_page and select_page are the third choke point", () => {
+  test("guarded close forwards the resolved leased id and keeps the lease on refusal", async () => {
+    const { driver, closed } = stubDriver({ pages: [page("A"), page("B")] });
+    const { token, record } = await claimLease("chrome", "A", { label: "agent-one" });
+    const requested: string[] = [];
+    driver.closePageRespectingBeforeUnload = async (id) => {
+      requested.push(id);
+      return { success: false, status: "canceled", reason: "beforeunload dialog dismissed" };
+    };
+    await expect(closePage(driver, { target: "A", respectBeforeUnload: true })).rejects.toThrow(LeaseConflictError);
+    expect(requested).toEqual([]);
+
+    const res = await withLeaseScope(token, () => closePage(driver, { target: "index:0", respectBeforeUnload: true }));
+    expect(res).toEqual({ closed: "A", success: false, leaseReleased: false, status: "canceled", reason: "beforeunload dialog dismissed" });
+    expect(requested).toEqual(["A"]);
+    expect(closed).toEqual([]);
+    expect((await readLease("chrome", "A"))?.nonce).toBe(record.nonce);
+  });
+
+  test("guarded close releases the lease after confirmed destruction", async () => {
+    const { driver, closed } = stubDriver({ pages: [page("A")] });
+    const { token } = await claimLease("chrome", "A", { label: "agent-one" });
+    driver.closePageRespectingBeforeUnload = async () => ({ success: true });
+    const res = await withLeaseScope(token, () => closePage(driver, { target: "A", respectBeforeUnload: true }));
+    expect(res).toEqual({ closed: "A", success: true, leaseReleased: true });
+    expect(closed).toEqual([]);
+    expect(await readLease("chrome", "A")).toBeUndefined();
+  });
+
+  test("Firefox refuses guarded close and still supports explicit false", async () => {
+    const { driver, closed } = stubDriver({ scheme: "bidi", pages: [page("A")] });
+    await expect(closePage(driver, { target: "A", respectBeforeUnload: true })).rejects.toThrow(/not supported.*Firefox/);
+    expect(closed).toEqual([]);
+    expect(await closePage(driver, { target: "A", respectBeforeUnload: false })).toEqual({ closed: "A", success: true });
+  });
+
+  test("a non-boolean option never falls through to a forced close", async () => {
+    const { driver, closed } = stubDriver({ pages: [page("A")] });
+    await expect(closePage(driver, { target: "A", respectBeforeUnload: "true" as never })).rejects.toThrow(/must be a boolean/);
+    expect(closed).toEqual([]);
+  });
+
   test("close_page frees the lease of the tab it closed", async () => {
     const { driver, closed } = stubDriver({ pages: [page("A")] });
     const { token } = await claimLease("chrome", "A", { label: "agent-one" });

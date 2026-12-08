@@ -106,11 +106,28 @@ export const MANIFEST: ToolSpec[] = [
         "target": {
           "type": "string",
           "description": "Page selector (index:/url:/title:/label:/targetId, endpoint:<name>/ prefix, default active); grammar in server instructions."
+        },
+        "respectBeforeUnload": {
+          "type": "boolean",
+          "description": "Chromium only. Request a normal close, decline a beforeunload prompt, and verify the tab is gone before reporting success. Default false."
         }
       },
       "required": [
         "target"
       ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "inspect_page_close_state",
+    "description": "Read one Chromium page's document identity, browser tab activation, and close-related evidence.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "Explicit page selector or target ID." },
+        "lease": { "type": "string", "description": "Lease token when required for the addressed tab." }
+      },
+      "required": ["target"],
       "additionalProperties": false
     }
   },

@@ -4,7 +4,7 @@
  * Two exports:
  *   1. `TOOLS` : the registry mapping every chrome-devtools-mcp tool name
  *      (snake_case string, all 29 of them) plus the toolkit's own superset
- *      tools, 48 entries in all, to its raw-CDP implementation function. The
+ *      tools, 53 entries in all, to its raw-CDP implementation function. The
  *      CLI and any embedder dispatch through this single table.
  *   2. The client primitives, re-exported so consumers can build their own
  *      flows on the same connection/timeout machinery the tools use.
@@ -52,6 +52,7 @@ import { grantPermissions } from "./tools/permissions.ts";
 import { listTabGroups, groupTabs, ungroupTabs } from "./tools/tab-groups.ts";
 // --- structured extraction (cleaned page HTML -> OpenAI-compatible endpoint, both backends) ---
 import { extractPage } from "./tools/extract.ts";
+import { inspectPageCloseState } from "./tools/inspect-page-close-state.ts";
 
 /** A toolkit tool: a single typed-args function returning JSON-serializable data. */
 export type ToolFn = (args: never) => Promise<unknown>;
@@ -87,7 +88,7 @@ function onCdp<A>(fn: (driver: ReturnType<typeof createCdpDriver>, args: A) => P
  * named path, and `grant_permissions`, which answers permission prompts for an origin; both
  * chrome-only and both driven from a standing browser-endpoint connection, see
  * tools/browser-session.ts).
- * 29 + 1 + 3 + 3 + 3 + 2 + 2 + 2 + 1 (extract_page) + 2 (focus pair) + 3 (tab groups, tools/tab-groups.ts) + 1 (list_contexts, #12) = 52 entries total. Listed explicitly so the mapping is auditable at a glance and
+ * 29 + 1 + 3 + 3 + 3 + 2 + 2 + 2 + 1 (extract_page) + 2 (focus pair) + 3 (tab groups, tools/tab-groups.ts) + 1 (list_contexts, #12) + 1 (inspect_page_close_state, #32) = 53 entries total. Listed explicitly so the mapping is auditable at a glance and
  *  the CLI can `--list` it.
  *
  * 20 of the 29 MCP-parity tools (pages/navigation/evaluate/snapshot/interaction/
@@ -96,10 +97,11 @@ function onCdp<A>(fn: (driver: ReturnType<typeof createCdpDriver>, args: A) => P
  * See shared-tools.ts's file header for the shape/behavior contract this preserves.
  */
 export const TOOLS = {
-  // pages (4)
+  // pages (5)
   list_pages: onCdp(SHARED_TOOLS.list_pages),
   new_page: onCdp(SHARED_TOOLS.new_page),
   close_page: onCdp(SHARED_TOOLS.close_page),
+  inspect_page_close_state: inspectPageCloseState,
   select_page: onCdp(SHARED_TOOLS.select_page),
   // navigation (2)
   navigate_page: onCdp(SHARED_TOOLS.navigate_page),
