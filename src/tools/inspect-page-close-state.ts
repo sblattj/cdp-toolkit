@@ -7,7 +7,10 @@ const COMMAND_MS = 1_000;
 
 type Blocker = "author-closed-shadow" | "embedded-document" | "editor" | "unload-listener" | "scripted-page" | "changed-form-control" | "playing-media";
 const CHECKS = ["documentId", "active", "dom", "unloadListeners", "formState", "media"] as const;
-const NOT_OBSERVED = Object.freeze(["script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners"] as const);
+const NOT_OBSERVED = Object.freeze([
+  "script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners",
+  "off-dom-media", "web-audio", "edit-context", "form-associated-custom-elements",
+] as const);
 type Unknown = { field: typeof CHECKS[number]; reason: string };
 
 interface Inspection {
@@ -99,7 +102,14 @@ function readPageState() {
       }
     }
     for (const element of elements) {
-      if (element instanceof HTMLElement && element.isContentEditable) editor = true;
+      if (!editor && element instanceof HTMLElement) {
+        editor = Boolean(element.isContentEditable);
+        // Native inputs can have an editable UA style. Their state is checked below.
+        if (!editor && !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)) {
+          const mode = getComputedStyle(element).getPropertyValue("-webkit-user-modify");
+          editor = mode === "read-write" || mode === "read-write-plaintext-only";
+        }
+      }
       try {
         if (element instanceof HTMLMediaElement) playing ||= !element.paused && !element.ended;
       } catch {
@@ -183,7 +193,14 @@ type Attach = (target: string) => Promise<PageConnection>;
 /** Observe one document under the ordinary target lease gate. All attaches and
  * remote handles are scoped to the call. Never install an extension here. */
 export async function inspectPageCloseState(args: { target: string; lease?: string }): Promise<Inspection> {
-  if (typeof args?.target !== "string" || !args.target.trim()) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("inspect_page_close_state expects an object with target and optional lease");
+  }
+  const unexpected = Object.keys(args).filter((key) => key !== "target" && key !== "lease");
+  if (unexpected.length) {
+    throw new Error(`inspect_page_close_state unknown argument(s): ${unexpected.join(", ")}. Use target and optional lease.`);
+  }
+  if (typeof args.target !== "string" || !args.target.trim()) {
     throw new Error("inspect_page_close_state requires an explicit page target");
   }
 
@@ -232,7 +249,7 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
     }
 
     try {
-      // Native bindings in an isolated world keep this expression independent of page code.
+      // Run the toolkit expression in an isolated world with the native DOM prototypes.
       const { executionContextId } = await conn.send<{ executionContextId: number }>(
         "Page.createIsolatedWorld", { frameId: before.id, worldName: "cdp-toolkit-close-inspection" },
       );

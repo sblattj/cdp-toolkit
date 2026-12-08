@@ -295,11 +295,11 @@ That shape is deliberate. The MCP **2026-07-28** revision puts lazy discovery on
 - A `query` that is an exact tool name returns that one tool.
 - Any other `query` ranks the available tools by name (strongest), group, and full docs, and returns JSON `{query, total, matches: [{name, group, listed, description, inputSchema}], next}`. `limit` defaults to 8, max 20.
 
-The whole 52-tool surface, as `search_tools {}` prints it on the default profile under Chrome:
+The whole 53-tool surface, as `search_tools {}` prints it on the default profile under Chrome:
 
 ```
-cdp-toolkit 3.7.0 · browser=chrome · 52 tools available, 7 in tools/list (CDP_TOOL_PROFILE=gateway)
-[partly listed] core (12): list_pages, new_page, close_page, select_page, navigate_page, wait_for, take_snapshot, click, fill, type_text, evaluate_script, take_screenshot
+cdp-toolkit 3.13.0 · browser=chrome · 53 tools available, 7 in tools/list (CDP_TOOL_PROFILE=gateway)
+[partly listed] core (13): list_pages, new_page, close_page, inspect_page_close_state, select_page, navigate_page, wait_for, take_snapshot, click, fill, type_text, evaluate_script, take_screenshot
 [hidden] input (9): hover, drag, scroll, dispatch_mouse, press_key, fill_form, upload_file, focus_emulation, click_focus_gated
 [hidden] cookies (3): list_cookies, set_cookie, delete_cookies
 [hidden] network (2): list_network_requests, get_network_request
@@ -552,7 +552,9 @@ Run `cdp inspect_page_close_state --target <targetId>` on Chromium. The tool use
 
 The `blockers` array can report `author-closed-shadow`, `embedded-document` (including a PDF), `editor`, `unload-listener` (Window `beforeunload` or `unload`), `scripted-page` (executable script elements or inline event handlers present in the DOM), `changed-form-control` and `playing-media`. The read checks the main document and its open shadow roots for changes from form defaults, selected files, invalid input the browser is holding, and media playback. It skips native form-control shadow roots.
 
-`unknown` gives a field and a reason for observations the tool attempted but could not complete. If the main document changes during inspection, the tool returns unknown checks and a null document ID. `notObserved` lists inherent limits on every result: script history, workers, timers, transfers, downloads, and isolated-world unload listeners. For example, the tool can detect a registered Window unload listener after the script that set it is removed, but it cannot detect a draft that the removed script is holding in memory.
+Never ignore `scripted-page`. Expect it on most real pages. Treat a page with this blocker as having unknown unsaved state. A controlled input can copy the user's typed text into the field's default, so the value comparison can miss the edit and `scripted-page` may be the only signal.
+
+`unknown` gives a field and a reason for observations the tool attempted but could not complete. If the main document changes during inspection, the tool returns unknown checks and a null document ID. `notObserved` lists inherent limits on every result: script history, workers, timers, transfers, downloads, isolated-world unload listeners, off-DOM media (including `new Audio()`), Web Audio, EditContext, and form-associated custom elements. For example, the tool can detect a registered Window unload listener after the script that set it is removed, but it cannot detect a draft that the removed script is holding in memory.
 
 The read detaches when done and returns blocker kinds without page text, field contents, page URLs, or listener source. Some browser debugging transports may show a banner or consent prompt. Activation comes from the optional tab-groups helper's live worker. If the worker is absent or idle, the tool leaves the extension profile alone and returns `active:"unknown"`.
 

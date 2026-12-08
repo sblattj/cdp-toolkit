@@ -1,11 +1,12 @@
 /** Run with: CHROME_BIN=... bash test/guarded-close-smoke.sh inspect-page-close-state-smoke */
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { TOOLS } from "../src/index.ts";
 import { BASE, openBrowser, withPage } from "../src/client.ts";
 
 declare const Bun: {
@@ -46,7 +47,10 @@ const fixtures: Record<string, { html: string; blockers: string[] }> = {
   detached: { html: '<script>addEventListener("beforeunload", e => e.preventDefault()); document.currentScript.remove()</script>', blockers: ["unload-listener"] },
 };
 
-const limits = ["script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners"];
+const limits = [
+  "script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners",
+  "off-dom-media", "web-audio", "edit-context", "form-associated-custom-elements",
+];
 
 const fixture = Bun.serve({
   hostname: "127.0.0.1",
@@ -57,6 +61,18 @@ const fixture = Bun.serve({
       '<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head><h:title>Fixture</h:title></h:head><h:body><h:script>void 0</h:script></h:body></h:html>',
       { headers: { "content-type": "application/xhtml+xml" } },
     );
+    if (name === "css-editor") return new Response(`<!doctype html>
+      <style>.edit { -webkit-user-modify: read-write; }</style><div class=edit>Draft</div>`, {
+      headers: { "content-type": "text/html" },
+    });
+    if (name === "css-plain-editor") return new Response(`<!doctype html>
+      <div><template shadowrootmode=open><p style="-webkit-user-modify: read-write-plaintext-only">Draft</p></template></div>`, {
+      headers: { "content-type": "text/html" },
+    });
+    if (name === "controlled") return new Response(`<!doctype html>
+      <input value=original><script>document.querySelector('input').oninput = (event) => {
+        event.target.defaultValue = event.target.value;
+      };</script>`, { headers: { "content-type": "text/html" } });
     if (name === "controls") return new Response(`<!doctype html>
       <input id=text value=original><input id=check type=checkbox><input id=file type=file>
       <input type=radio name=g checked><input type=radio name=g checked>
@@ -146,6 +162,39 @@ try {
       pass("lease enforcement and call_tool use the same inspection");
     }
   }
+
+  for (const name of ["css-editor", "css-plain-editor"]) {
+    const tab = await open(name);
+    const state = await inspect(tab);
+    assert.deepEqual(state.blockers, ["editor"], name + JSON.stringify(state));
+    assert.deepEqual(state.unknown, []);
+    pass(`${name}: computed CSS editability is observed`);
+  }
+
+  const controlled = await open("controlled");
+  await call("click", { target: controlled.targetId, selector: "input" });
+  await call("type_text", { target: controlled.targetId, selector: "input", text: "draft" });
+  assert.equal(await evaluate(controlled, "document.querySelector('input').defaultValue.includes('draft')"), true);
+  assert.deepEqual((await inspect(controlled)).blockers, ["scripted-page"]);
+  pass("scripted-page remains the only finding when an input handler copies typed text into the default");
+
+  const typo = { target: article.targetId, bogus: 1 };
+  for (const [name, args] of [
+    [INSPECT, typo],
+    ["call_tool", { name: INSPECT, arguments: typo }],
+    ["call_tool", { name: INSPECT, arguments: { target: article.targetId }, bogus: 1 }],
+  ] as const) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true);
+    assert.match(JSON.stringify(result.content), /unknown argument.*bogus/);
+  }
+  await assert.rejects(() => TOOLS.inspect_page_close_state(typo), /unknown argument.*bogus/);
+  const badFlag = spawnSync(process.execPath, [cli, INSPECT, "--target", article.targetId, "--bogus=1"], {
+    env, encoding: "utf8", timeout: 4_000,
+  });
+  assert.equal(badFlag.status, 1);
+  assert.match(badFlag.stderr, /unknown argument.*bogus/);
+  pass("direct MCP, call_tool, CLI and library reject unknown inspection arguments");
 
   const controls = await open("controls");
   assert.deepEqual((await inspect(controls)).blockers, []);
