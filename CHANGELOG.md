@@ -7,9 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.15.0] - 2026-12-08
+
+Fixes #34.
+
 ### Added
 
-- **`close_page` can close a tab only if nothing in it can be lost (#34).** On Chromium, pass the `documentId` from `inspect_page_close_state` as `ifUntouched`. The check runs inside the same call, right before the close: still the first document the tab loaded (not a form result, a reload or a page the first one went on to), not the active tab, opened by this toolkit in the background, no tool that may change a page has run on it (navigation and `evaluate_script` included), document never on screen, no input and no text in a field. Otherwise the tab stays open with `status:"kept"` and a reason. Tabs opened by an earlier version are always kept. Firefox rejects the option. Use by a process with another `CDP_ARTIFACT_DIR`, an older toolkit or another debugger client isn't seen; the README lists the limits.
+- **`close_page` can close a tab only if nothing in it can be lost (#34).** On Chromium, pass the `documentId` from `inspect_page_close_state` as `ifUntouched`. The check runs inside the same call, right before the close: still the first document the tab loaded (not a form result, a page the browser reports as reloaded or a page the first one went on to), not the active tab, opened by this toolkit in the background, no tool that may change a page has run on it (navigation and `evaluate_script` included), document never on screen, no input and no text in a field. Otherwise the tab stays open with `status:"kept"` and a reason. Tabs opened by an earlier version are always kept. Firefox rejects the option. Use by a process with another `CDP_ARTIFACT_DIR`, an older toolkit or another debugger client isn't seen; the README lists the limits.
 
 ### Changed
 
