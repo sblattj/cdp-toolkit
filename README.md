@@ -407,7 +407,7 @@ Both spawn their own disposable headless Chrome and front it with a proxy that r
 
 **Prompt shape (`prompt`, `CDP_EXTRACT_PROMPT`).** By default (`prompt:"html"`) the cleaned HTML is the *only* user message and your schema rides in `response_format` alone — which is what the **hosted** Schematron API expects, since it injects the schema into the prompt server-side. Point `baseUrl` at a **locally served open-weight Schematron** (e.g. an MLX `schematron8B`) and that breaks: the open weights were fine-tuned on a prompt with the schema *inside* the user message, and a bare-HTML prompt returns garbage even under constrained decoding. `prompt:"schematron"` sends the model card's own messages instead — a `You are a helpful assistant` system message plus a user message carrying the compact `JSON.stringify`'d schema, then the HTML, then `MAKE SURE ITS VALID JSON.` That adds roughly the stringified schema's length to the prompt (`maxChars` caps the **HTML** only; the true count still comes back in `usage.promptTokens`). `schematron` mode sends **no `response_format`** at all — the schema already lives in the prompt, and the client validates only that the response parses as JSON. (Measured 2026-09-12 against a locally served open-weight Schematron-8B under llguidance-constrained decoding: identical messages returned `{"stories": []}` in 6 completion tokens with `response_format` present, versus a valid, schema-conformant 5-story result in 285 tokens with it omitted — constrained decoding on top of an already-inlined schema is redundant and, on real markup, harmful.) The per-call arg wins over `CDP_EXTRACT_PROMPT`, and anything but `html`/`schematron` is rejected before any page or network work.
 
-Works on both backends (Chrome and Firefox); see the `extract_page` row in [The tools](#the-tools-29-parity--23-superset--52) for the full parameter set.
+Works on both backends (Chrome and Firefox); see the `extract_page` row in [The tools](#the-tools-29-parity--24-superset--53) for the full parameter set.
 
 ## Firefox (WebDriver BiDi)
 
@@ -979,7 +979,7 @@ If Teams is not running when the server starts, `teams` just shows as down in `l
 src/
   client.ts          # CdpConnection, openPage/withPage/openBrowser, resolveTarget, timeouts
   types.ts           # Target, TargetSelector, Uid, CDP envelopes
-  index.ts           # TOOLS registry (52) + re-exported client primitives
+  index.ts           # TOOLS registry (53) + re-exported client primitives
   cli.ts             # the Bun CLI
   mcp.ts             # stdio MCP server, dual-era (serveStdio): static cacheable tools/list
   version.ts         # the VERSION constant, single source of truth with package.json
