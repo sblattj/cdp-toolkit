@@ -177,6 +177,8 @@ try {
   assert.deepEqual(await tool("close_page", tabArgs(protectedTab)), {
     closed: protectedTab.targetId, success: true, leaseReleased: true,
   });
+  // A plain close answers when Chrome has accepted it, which can be just before the tab is gone.
+  for (let i = 0; i < 40 && await present(protectedTab.targetId); i++) await delay(50);
   assert.equal(await present(protectedTab.targetId), false);
   assert.equal(await readLease("chrome", protectedTab.targetId), undefined);
   pass("omitting the option force-closes the same dirty tab and releases its lease");
