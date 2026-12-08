@@ -127,7 +127,7 @@ describe("activity records", () => {
     expect(gridRunning()).toBe(false);
     await noteActivity("chrome", "T1", { url: "https://example.com/" });
     await assertLeaseOk("chrome", "T2", { url: "https://example.com/" });
-    expect(readdirSync(dir)).toEqual([]);
+    expect(readdirSync(dir)).toEqual(["touched-T2"]); // the use mark (useMarks.ts), no grid record
   });
 
   test("OFF: a pid file naming a dead process counts as off", async () => {

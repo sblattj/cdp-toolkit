@@ -6,24 +6,33 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { chromeLeaseBackend } from "../leases.ts";
 import { readOrigin } from "../origins.ts";
-import { inspectForClose, readPageState, type PageState } from "../tools/inspect-page-close-state.ts";
+import { mayBeUsed } from "../useMarks.ts";
+import { openPage } from "../client.ts";
+import { activeTab, inspectForClose, readPageState, type PageState } from "../tools/inspect-page-close-state.ts";
 import { HELPER_EXTENSION_ID, liveTabGroupsHelper } from "../tools/tab-groups.ts";
 import type { SessionSend } from "./guardedClose.ts";
 import { requestWorkerStart } from "./workers.ts";
 
 const HELPER_WAIT_MS = 3_000;
+const ACTIVE_MS = 1_000;
 /** Most real pages have these. They stand for edits the page check can't see, which the record and the
  *  activation, input and text checks rule out together. */
 const RULED_OUT = new Set(["scripted-page", "unload-listener"]);
 
 const OTHER_DOCUMENT = "The tab no longer shows the inspected document.";
 
-async function recordReason(targetId: string): Promise<string | undefined> {
+const ACTIVE = "The tab is the active tab in its window.";
+
+/** The use mark is read last, so a tool that starts during this check still counts. */
+async function recordReason(targetId: string, documentId: string): Promise<string | undefined> {
   const origin = await readOrigin(chromeLeaseBackend(), targetId);
-  if (origin?.untouched === undefined) return "There is no record that this toolkit opened the tab and tracked changes to it.";
-  if (origin.untouched !== true) return "A tool that may change the page has run on this tab.";
-  if (origin.keptWhy === "shown") return "The tab was opened or shown for a person.";
-  return undefined;
+  if (origin?.keptWhy === "shown") return "The tab was opened or shown for a person.";
+  if (origin?.kept) return "The tab was released to stay open.";
+  if (origin && await mayBeUsed(targetId)) return "A tool that may change the page has run on this tab.";
+  if (!origin || origin.firstDocument === undefined) return "There is no record that this toolkit opened the tab and tracked changes to it.";
+  if (typeof origin.firstDocument !== "string") return "The first document in the tab is not recorded yet.";
+  if (origin.firstDocument !== documentId) return "The tab has navigated since it was opened.";
+  return await mayBeUsed(targetId) ? "A tool that may change the page has run on this tab." : undefined;
 }
 
 function pageReason(state: PageState | undefined): string | undefined {
@@ -44,7 +53,7 @@ async function wakeHelper(targetId: string): Promise<void> {
 }
 
 export async function whyKept(targetId: string, documentId: string): Promise<string | undefined> {
-  const recorded = await recordReason(targetId);
+  const recorded = await recordReason(targetId, documentId);
   if (recorded) return recorded;
   await wakeHelper(targetId).catch(() => undefined);
   const { inspection, state } = await inspectForClose({ target: targetId });
@@ -53,7 +62,7 @@ export async function whyKept(targetId: string, documentId: string): Promise<str
     return `Could not be determined: ${inspection.unknown.map(({ field, reason }) => `${field} (${reason})`).join(", ")}`;
   }
   if (inspection.documentId !== documentId) return OTHER_DOCUMENT;
-  if (inspection.active !== false) return "The tab is the active tab in its window.";
+  if (inspection.active !== false) return ACTIVE;
   const blockers = inspection.blockers.filter((kind) => !RULED_OUT.has(kind));
   if (blockers.length) return `The page has: ${blockers.join(", ")}.`;
   return pageReason(state);
@@ -62,6 +71,8 @@ export async function whyKept(targetId: string, documentId: string): Promise<str
 /** The last look, on the session that is about to send the close. */
 export async function whyKeptNow(send: SessionSend, targetId: string, documentId: string): Promise<string | undefined> {
   const frame = async () => (await send<{ frameTree: { frame: { id: string; loaderId: string } } }>("Page.getFrameTree")).frameTree.frame;
+  const active = await activeTab(targetId, async (id) => (await openPage(id, { timeoutMs: ACTIVE_MS })).conn, AbortSignal.timeout(ACTIVE_MS));
+  if (active !== false) return active ? ACTIVE : "Whether the tab is active could not be read again before the close.";
   const { executionContextId } = await send<{ executionContextId: number }>(
     "Page.createIsolatedWorld", { frameId: (await frame()).id, worldName: "cdp-toolkit-close-inspection" },
   );
@@ -71,7 +82,10 @@ export async function whyKeptNow(send: SessionSend, targetId: string, documentId
   const reason = pageReason(exceptionDetails ? undefined : result?.value);
   if (reason) return reason;
   if ((await frame()).loaderId !== documentId) return OTHER_DOCUMENT;
-  return recordReason(targetId);
+  // The back/forward cache can bring the first document back, with its id, after others were used.
+  const { entries } = await send<{ entries: unknown[] }>("Page.getNavigationHistory");
+  if (entries.length !== 1) return "The tab has more than one history entry.";
+  return recordReason(targetId, documentId);
 }
 
-/* CDP: Page.getFrameTree/createIsolatedWorld; Runtime.evaluate. */
+/* CDP: Page.getFrameTree/createIsolatedWorld/getNavigationHistory; Runtime.evaluate. */

@@ -79,3 +79,23 @@ test("focus:true sends background:false (foreground, the old default)", async ()
   expect(conn.params[conn.sent.indexOf("Target.createTarget")]).toEqual({ url: "about:blank", background: false });
   expect(conn.sent).not.toContain("Target.activateTarget");
 });
+
+// close_page {ifUntouched} may take a document for the tab's first one only right after the first commit.
+test("the age counts from the last answer that came before the first event", async () => {
+  const age = async (eventAfterMs: number, answers: boolean) => {
+    const conn = fakeConn({ eventAfterMs });
+    const send = conn.send.bind(conn);
+    conn.send = ((m: string, p?: Record<string, unknown>) => (m === "Target.getTargetInfo" && !answers ? new Promise(() => undefined) : send(m, p))) as never;
+    let ageMs = () => 0;
+    await createSettledTarget(conn as never, "https://example.com/", 2000, { onCreated: (_id, _ready, a) => { ageMs = a; } });
+    return ageMs();
+  };
+  expect(await age(700, true)).toBeLessThan(400);
+  expect(await age(700, false)).toBeGreaterThan(650);
+});
+
+test("ready rejects when the browser never sends the event", async () => {
+  let ready: Promise<void> | undefined;
+  await createSettledTarget(fakeConn({}) as never, "about:blank", 50, { onCreated: (_id, r) => { ready = r; } });
+  await expect(ready!).rejects.toThrow("did not settle");
+});

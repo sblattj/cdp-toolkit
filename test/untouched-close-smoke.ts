@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { BASE, listTargets, openBrowser } from "../src/client.ts";
 import { TOOLS } from "../src/index.ts";
-import { readOrigin } from "../src/origins.ts";
+import { mayBeUsed } from "../src/useMarks.ts";
 
 declare const Bun: {
   serve(opts: { hostname: string; port: number; fetch(req: Request): Response | Promise<Response> }): { port: number; stop(): void };
@@ -43,6 +43,7 @@ async function call<T>(name: string, args: Record<string, unknown> = {}): Promis
   if (res.isError) throw new Error(res.content[0]!.text);
   return JSON.parse(res.content[0]!.text) as T;
 }
+const NOT_READ = /^(Could not be determined|Whether the tab is active could not|The first document in the tab is not recorded yet)/;
 const pass = (what: string) => console.log(`PASS ${what}`);
 const alive = async (id: string) => (await listTargets()).some((t) => t.id === id);
 const open = async (name = "app") => {
@@ -60,20 +61,31 @@ const inspect = async (target: string) => {
 };
 
 async function kept(what: string, id: string, documentId: string, reason: RegExp): Promise<void> {
-  const res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
-  assert.equal(res.success, false, what);
+  let res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+  for (let retry = 1; retry <= 5 && !res.success && NOT_READ.test(res.reason ?? "") && !reason.test(res.reason ?? ""); retry++) {
+    console.log(`RETRY ${retry} ${what}: ${JSON.stringify(res)}`);
+    await delay(250);
+    res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+  }
+  assert.equal(res.success, false, `${what}: ${JSON.stringify(res)}`);
   assert.equal(res.status, "kept", `${what}: ${JSON.stringify(res)}`);
   assert.match(res.reason ?? "", reason, what);
   assert.ok(await alive(id), `${what}: still open`);
   pass(`kept: ${what} (${res.reason})`);
   await call("close_page", { target: id });
 }
-async function closes(what: string, id: string, documentId: string): Promise<void> {
-  let res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
-  // On a busy machine the inspection can run out of time, which keeps the tab. Only that is retried.
-  for (let retry = 1; retry <= 2 && res.reason?.startsWith("Could not be determined"); retry++) {
-    console.log(`RETRY ${retry} ${what}: ${res.reason.slice(0, 120)}`);
-    res = await call<Closed>("close_page", { target: id, ifUntouched: documentId });
+type CloseArgs = { target: string; ifUntouched: string };
+async function closes(
+  what: string, id: string, documentId: string,
+  close = (args: CloseArgs) => call<Closed>("close_page", args),
+): Promise<void> {
+  const args = { target: id, ifUntouched: documentId };
+  let res = await close(args);
+  // On a busy machine a read can run out of time, which keeps the tab. Only that is retried.
+  for (let retry = 1; retry <= 5 && !res.success && NOT_READ.test(res.reason ?? ""); retry++) {
+    console.log(`RETRY ${retry} ${what}: ${JSON.stringify(res)}`);
+    await delay(250);
+    res = await close(args);
   }
   assert.equal(res.success, true, `${what}: ${JSON.stringify(res)}`);
   assert.equal(await alive(id), false, `${what}: gone`);
@@ -93,21 +105,22 @@ try {
   id = await open();
   await call("take_snapshot", { target: id });
   await call("take_screenshot", { target: id });
-  await call("navigate_page", { target: id, url: at("two") });
-  await closes("a page that was only read and navigated", id, await inspect(id));
+  await closes("a page that was only read", id, await inspect(id));
 
   id = await open();
-  const lib = await inspect(id);
-  assert.equal((await TOOLS.close_page({ target: id, ifUntouched: lib }) as Closed).success, true);
-  pass("closed: library call");
+  await call("navigate_page", { target: id, url: at("two") });
+  await kept("a page that was navigated", id, await inspect(id), /tool that may change/);
+
   id = await open();
-  const viaCli = JSON.parse(execFileSync(process.execPath, [cli, "close_page", "--target", id, "--ifUntouched", await inspect(id)], { env, encoding: "utf8" })) as Closed;
-  assert.equal(viaCli.success, true, JSON.stringify(viaCli));
-  pass("closed: CLI call");
+  documentId = await inspect(id);
+  await closes("library call", id, documentId, async (args) => await TOOLS.close_page(args) as Closed);
   id = await open();
-  const gate = await call<Closed>("call_tool", { name: "close_page", arguments: { target: id, ifUntouched: await inspect(id) } });
-  assert.equal(gate.success, true, JSON.stringify(gate));
-  pass("closed: through call_tool");
+  documentId = await inspect(id);
+  await closes("CLI call", id, documentId, async (args) =>
+    JSON.parse(execFileSync(process.execPath, [cli, "close_page", "--target", args.target, "--ifUntouched", args.ifUntouched], { env, encoding: "utf8" })) as Closed);
+  id = await open();
+  documentId = await inspect(id);
+  await closes("through call_tool", id, documentId, (args) => call<Closed>("call_tool", { name: "close_page", arguments: args }));
 
   const helper = async () => (await listTargets()).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"));
   id = await open();
@@ -142,8 +155,11 @@ try {
 
   id = await open();
   const stale = await inspect(id);
-  await call("navigate_page", { target: id, reload: true });
+  await withRaw(id, (send) => send("Page.reload"));
+  await delay(400);
   await kept("another document", id, stale, /no longer shows/);
+  id = await open();
+  await kept("a document id that was never this tab's", id, stale, /navigated since/);
 
   for (const [name, reason] of [["prefilled", /holds text/], ["editor", /editor/], ["frame", /embedded-document/]] as const) {
     id = await open(name);
@@ -158,13 +174,13 @@ try {
     for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "a", text: type === "keyDown" ? "a" : undefined });
     await send("Runtime.evaluate", { expression: "i.value = ''; i.oninput()" });
   });
-  assert.equal((await readOrigin("chrome", id))?.untouched, true);
+  assert.equal(await mayBeUsed(id), false);
   await kept("input from another client, field empty again", id, documentId, /on screen or received input/);
 
   id = await open();
   documentId = await inspect(id);
   await withRaw(id, (send) => send("Runtime.evaluate", { expression: "i.value = 'x'; i.oninput()" }));
-  assert.equal((await readOrigin("chrome", id))?.untouched, true);
+  assert.equal(await mayBeUsed(id), false);
   await kept("controlled field filled by another client", id, documentId, /holds text/);
 
   const browser = await openBrowser();

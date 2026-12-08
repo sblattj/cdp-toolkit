@@ -5,6 +5,7 @@
  */
 import { beaconSupported, contentionWarning, installBeacon, readHumanActiveMs } from "./activity.ts";
 import type { BrowserDriver } from "./driver.ts";
+import { markUsed } from "./useMarks.ts";
 import { markKept, newTrackedPage, readOrigin } from "./origins.ts";
 import { forgetOwnedTab } from "./ownedTabs.ts";
 import { reapAllowed, reapStaleAgentTabs, type ReapedTab } from "./reap.ts";
@@ -252,7 +253,11 @@ export async function releasePage(
     // acquired first, so the caller holds it by the time we release it.
     const page = await resolvePage(driver, args.target);
     targetId = page.id;
-    if (args.close === false && (await readLease(backend, targetId))) await markKept(backend, targetId, "released");
+    if (args.close === false) {
+      if (await readLease(backend, targetId)) await markKept(backend, targetId, "released");
+      // Nothing to release, but the caller still said to leave the tab open.
+      else if (backend !== "firefox") await markUsed([targetId]);
+    }
     released = (await releaseLeaseFor(backend, targetId)).released;
   }
 

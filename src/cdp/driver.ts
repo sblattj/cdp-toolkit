@@ -8,6 +8,7 @@
 import { CdpConnection, CdpError, listTargets, openBrowser, openPage, resolveTarget, type PageConnection } from "../client.ts";
 import { openSession } from "./session.ts";
 import { closeRespectingBeforeUnload } from "./guardedClose.ts";
+import { takeFirstDocument, watchFirstDocument } from "./firstDocument.ts";
 import { whyKept, whyKeptNow } from "./untouchedClose.ts";
 import { keepFrontApp } from "../frontApp.ts";
 import type { Target, TargetSelector } from "../types.ts";
@@ -1984,6 +1985,7 @@ function noSuchTarget(e: unknown): never {
 }
 /** Upper bound on waiting for a new tab to settle; see createSettledTarget. */
 export const NEW_TARGET_SETTLE_MS = 2000;
+const FIRST_COMMIT_POLL_MS = 100;
 
 /**
  * Create a tab and return only once the browser has finished adopting it.
@@ -2011,32 +2013,64 @@ export const NEW_TARGET_SETTLE_MS = 2000;
  * front app to put back. A hidden target emits its first targetInfoChanged like any other
  * (measured ~46ms on Vivaldi 156), so the settle wait is unchanged. Without opts.hidden the
  * params are exactly what they were before hidden tabs existed.
+ *
+ * opts.onCreated runs as soon as the id is known, before the front app is put back. Its `ready`
+ * resolves at the first targetInfoChanged, when attaching is safe, and rejects without one. Its
+ * `ageMs` is an upper bound on how long ago the tab's first document can have been committed: the
+ * browser sends that event at the first commit, and messages arrive in order, so a command answered
+ * before the event proves that nothing was committed when the command was sent.
  */
 export async function createSettledTarget(
   conn: Pick<CdpConnection, "send" | "on">,
   url: string,
   settleMs = NEW_TARGET_SETTLE_MS,
-  opts: { focus?: boolean; hidden?: boolean } = {},
+  opts: { focus?: boolean; hidden?: boolean; onCreated?: (id: string, ready: Promise<void>, ageMs: () => number) => void } = {},
 ): Promise<string> {
   const changed = new Set<string>();
   let id = "";
   let wake: (() => void) | undefined;
+  let asking: ReturnType<typeof setInterval> | undefined;
+  const ready = Promise.withResolvers<void>();
+  ready.promise.catch(() => undefined); // nobody may be waiting for it
   const off = conn.on("Target.targetInfoChanged", (params) => {
     const t = (params as { targetInfo?: { targetId?: string } }).targetInfo?.targetId;
     if (!t) return;
     changed.add(t);
-    if (t === id) wake?.();
+    if (t === id) {
+      ready.resolve();
+      clearInterval(asking);
+      wake?.();
+    }
   });
   try {
     await conn.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     const hidden = opts.hidden === true;
     const params = hidden ? { url, background: true, hidden: true } : { url, background: opts.focus !== true };
-    const create = () => conn.send<{ targetId: string }>("Target.createTarget", params);
+    const create = async () => {
+      const now = () => ({ mono: performance.now(), wall: Date.now() });
+      let empty = now();
+      // The larger of the two: the monotonic clock can stand still while the machine sleeps.
+      const ageMs = () => Math.max(performance.now() - empty.mono, Math.abs(Date.now() - empty.wall));
+      const res = await conn.send<{ targetId: string }>("Target.createTarget", params);
+      id = res.targetId;
+      if (id) {
+        if (changed.has(id)) ready.resolve();
+        if (opts.onCreated) {
+          opts.onCreated(id, ready.promise, ageMs);
+          asking = setInterval(() => {
+            const sent = now();
+            void conn.send("Target.getTargetInfo", { targetId: id })
+              .then(() => { if (!changed.has(id)) empty = sent; }, () => undefined);
+          }, FIRST_COMMIT_POLL_MS);
+          if (changed.has(id)) clearInterval(asking);
+        }
+      }
+      return res;
+    };
     // A background createTarget still brings the browser app forward on macOS: put the user's app back.
     // A hidden one does not, and a foreground one is meant to.
     const { targetId } = opts.focus === true || hidden ? await create() : await keepFrontApp(create);
     if (!targetId) throw driverError("page-error", "Target.createTarget returned no targetId");
-    id = targetId;
     if (!changed.has(targetId)) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, settleMs);
@@ -2045,6 +2079,8 @@ export async function createSettledTarget(
     }
     return targetId;
   } finally {
+    clearInterval(asking);
+    ready.reject(new Error("the tab did not settle"));
     off();
   }
 }
@@ -2061,7 +2097,7 @@ export function hiddenTabsEnabled(): boolean {
 function currentHiddenOwner(): HiddenTabOwner {
   return hiddenTabOwner(currentEndpoint().base, () => ({
     connect: () => openBrowser(),
-    createSettled: (conn, url, opts) => createSettledTarget(conn, url, NEW_TARGET_SETTLE_MS, opts),
+    createSettled: (conn, url, opts) => createSettledTarget(conn, url, NEW_TARGET_SETTLE_MS, { ...opts, onCreated: watchFirstDocument }),
   }));
 }
 
@@ -2094,9 +2130,15 @@ class CdpBrowserDriver implements BrowserDriver {
       return { id, url: url ?? "about:blank", title: "", hidden: true };
     }
     return withBrowserConn(async (conn) => {
-      const targetId = await createSettledTarget(conn, url ?? "about:blank", NEW_TARGET_SETTLE_MS, { focus: opts?.focus === true });
+      const targetId = await createSettledTarget(conn, url ?? "about:blank", NEW_TARGET_SETTLE_MS, {
+        focus: opts?.focus === true,
+        ...(opts?.focus === true ? {} : { onCreated: watchFirstDocument }),
+      });
       return { id: targetId, url: url ?? "about:blank", title: "" };
     });
+  }
+  firstDocument(id: string): Promise<string | undefined> {
+    return takeFirstDocument(id);
   }
   /** Copied verbatim from src/tools/pages.ts `closePage`: the actual `success` field is
    *  propagated (defaulting true only when the response omits it, matching newer Chromium

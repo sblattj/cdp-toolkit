@@ -20,7 +20,7 @@ import {
 } from "../src/cdp/hiddenTabs.ts";
 import { chromeLeaseBackend, markLongLivedProcess, readLease, withLeaseScope } from "../src/leases.ts";
 import { withEndpointScope, type Endpoint } from "../src/endpoints.ts";
-import { readOrigin } from "../src/origins.ts";
+import { readOrigin, trackingSettled } from "../src/origins.ts";
 import { listPages, navigatePage, newPage, selectPage, closePage } from "../src/shared-tools.ts";
 import { claimPage } from "../src/leases-tools.ts";
 import type { Target } from "../src/types.ts";
@@ -267,6 +267,7 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
   }
 
   afterEach(async () => {
+    await trackingSettled();
     await disposeHiddenTabs();
     markLongLivedProcess(false);
     fake.reset();
@@ -293,7 +294,9 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
     const res = await inEp(() => newPage(driver, { url: "https://a.test/" }));
     expect(res).toEqual({ targetId: "VIS2", url: "https://a.test/" });
     expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url: "https://a.test/", background: true }]);
-    expect(browserMsgs("Target.attachToTarget")).toEqual([]);
+    await trackingSettled();
+    // The one look at the tab's first document (cdp/firstDocument.ts).
+    expect(browserMsgs("Target.attachToTarget").map((m) => m.params)).toEqual([{ targetId: "VIS2", flatten: true }]);
     expect(browserMsgs("Emulation.setDeviceMetricsOverride")).toEqual([]);
   });
 
@@ -312,7 +315,9 @@ describe("CdpBrowserDriver hidden tabs (FakeCdpServer)", () => {
     const res = await inEp(() => newPage(driver, { url: "https://h.test/" }));
     expect(res).toEqual({ targetId: "HID2", url: "https://h.test/", hidden: true });
     expect(browserMsgs("Target.createTarget").map((m) => m.params)).toEqual([{ url: "https://h.test/", background: true, hidden: true }]);
-    expect(browserMsgs("Target.attachToTarget").map((m) => m.params)).toEqual([{ targetId: "HID2", flatten: true }]);
+    await trackingSettled();
+    // The owner's session and the look at the first document (cdp/firstDocument.ts).
+    expect(browserMsgs("Target.attachToTarget").map((m) => m.params)).toEqual([{ targetId: "HID2", flatten: true }, { targetId: "HID2", flatten: true }]);
     const override = browserMsgs("Emulation.setDeviceMetricsOverride");
     expect(override.length).toBe(1);
     expect(override[0]!.sessionId).toBe("S-HID2");

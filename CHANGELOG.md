@@ -9,7 +9,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- **`close_page` can close a tab only if nothing in it can be lost (#34).** On Chromium, pass the `documentId` from `inspect_page_close_state` as `ifUntouched`. The check runs inside the same call, right before the close: same document, not the active tab, opened by this toolkit, no tool that may change a page has run on it, never on screen, no input and no text in a field. Otherwise the tab stays open with `status:"kept"` and a reason. Tabs opened by an earlier version are always kept. Firefox rejects the option. Calls without it behave as before.
+- **`close_page` can close a tab only if nothing in it can be lost (#34).** On Chromium, pass the `documentId` from `inspect_page_close_state` as `ifUntouched`. The check runs inside the same call, right before the close: still the first document the tab loaded, not the active tab, opened by this toolkit in the background, no tool that may change a page has run on it (navigation and `evaluate_script` included), document never on screen, no input and no text in a field. Otherwise the tab stays open with `status:"kept"` and a reason. Tabs opened by an earlier version are always kept. Firefox rejects the option. Use by a process with another `CDP_ARTIFACT_DIR`, an older toolkit or another debugger client isn't seen; the README lists the limits.
+
+### Changed
+
+- **A tool can be refused when its use of a tab can't be recorded (#34).** On Chromium, a tool that may change a page now first writes a small file for that tab in `CDP_ARTIFACT_DIR`. If that fails (read-only directory, full disk, sandbox) and the tab is one this version opened and nothing has used yet, the tool doesn't run. The error names the file and says to make the directory readable and writable and call again. Other tabs, and tools that only read, work as before.
 
 ## [3.14.0] - 2026-12-07
 

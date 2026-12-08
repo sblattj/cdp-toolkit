@@ -32,6 +32,7 @@ import { join } from "node:path";
 import { currentEndpoint, leaseNamespace, type Endpoint } from "./endpoints.ts";
 import { noteActivity, currentToolName } from "./agent-grid/activity.ts";
 import { mayChangePage } from "./pageTouch.ts";
+import { markUsed } from "./useMarks.ts";
 
 /** Opaque ownership token. Hold it, pass it back, never parse or build one. */
 export type LeaseToken = string;
@@ -416,6 +417,8 @@ export interface LeaseCheckContext {
   /** Live ids from the resolution the caller just did, for "target-gone". */
   liveIds?: readonly string[];
   now?: number;
+  /** The tabs a tool on this target can change, when that is not the target itself (a frame). */
+  reaches?: readonly string[] | "every";
 }
 
 function describeTarget(targetId: string, ctx: LeaseCheckContext): string {
@@ -446,9 +449,9 @@ export async function assertLeaseOk(
   // AFTER the check so a refused call never lights a tile. A no-op unless a grid watcher is
   // running; never throws.
   await noteActivity(backend, targetId, { url: ctx.url });
-  // Before the tool runs, so a process killed half way leaves the tab marked. Imported here because
-  // origins.ts uses this module's constants while it loads.
-  if (mayChangePage(currentToolName())) await (await import("./origins.ts")).markTouched(backend, targetId);
+  // Before the tool runs, so a process killed half way leaves the tab marked. Firefox has no
+  // close_page {ifUntouched}, so nothing reads a mark there.
+  if (backend !== "firefox" && mayChangePage(currentToolName())) await markUsed(ctx.reaches ?? [targetId]);
 }
 
 async function checkLease(

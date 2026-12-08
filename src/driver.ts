@@ -796,6 +796,9 @@ export interface BrowserDriver {
   /** Opens the tab in the BACKGROUND by default, so the user's active tab and keyboard focus
    *  stay put. opts.focus:true opens it in the foreground (the old default). */
   newPage(url?: string, opts?: { focus?: boolean }): Promise<PageInfo>;
+  /** Id of the first document in a tab newPage just opened, or undefined when that is not certain.
+   *  Present only where close_page {ifUntouched} is supported. */
+  firstDocument?(id: string): Promise<string | undefined>;
   /** success mirrors the underlying protocol's own success signal when it has one (CDP's
    *  Target.closeTarget); a driver without such a signal reports true once close resolves. */
   closePage(id: string): Promise<{ success: boolean }>;

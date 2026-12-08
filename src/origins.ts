@@ -38,6 +38,7 @@ import { popupsSettled, reserveAgentTab } from "./ownedTabs.ts";
 import { scheduleGrouping } from "./tabGrouping.ts";
 import { noteActivity } from "./agent-grid/activity.ts";
 import { runsCode } from "./pageTouch.ts";
+import { announceOpening, markUsed, sweepMarks } from "./useMarks.ts";
 
 /** What list_pages can say about where a tab came from. There is deliberately
  *  no "human": see the file header. */
@@ -70,9 +71,9 @@ export interface OriginRecord extends OriginOwnership {
    *  unlike a lease, this record stays meaningful after that pid is gone. */
   pid: number;
   createdAt: number;
-  /** true: opened by a version that records page changes, and none so far. Missing means unknown.
-   *  Never goes back to true. Not part of any listing; close_page {ifUntouched} reads it. */
-  untouched?: boolean;
+  /** Id of the first document the tab loaded; null until it is known. Missing: the tab is not tracked.
+   *  close_page {ifUntouched} closes only a tab that still shows it. Not part of any listing. */
+  firstDocument?: string | null;
 }
 
 /** Same character policy as leaseFile, so the two stores agree on what a
@@ -121,7 +122,7 @@ const ORIGIN_FILE_RE = new RegExp(`^origin-(${BACKEND_KEY_SOURCE})-(.+)\\.json$`
 export async function recordOrigin(
   backend: LeaseBackend,
   targetId: string,
-  opts: { label?: string; now?: number; keptWhy?: KeptWhy; openedBy?: OriginRecord["openedBy"] | "unknown"; untouched?: boolean } = {},
+  opts: { label?: string; now?: number; keptWhy?: KeptWhy; openedBy?: OriginRecord["openedBy"] | "unknown"; track?: boolean } = {},
 ): Promise<void> {
   const openedBy = opts.openedBy ?? (isLongLivedProcess() ? "server" : "cli");
   const record: OriginRecord = {
@@ -133,7 +134,7 @@ export async function recordOrigin(
     ...(openedBy === "unknown" ? {} : { openedBy }),
     kept: opts.keptWhy !== undefined,
     ...(opts.keptWhy !== undefined ? { keptWhy: opts.keptWhy } : {}),
-    ...(opts.untouched === true ? { untouched: true } : {}),
+    ...(opts.track === true ? { firstDocument: null } : {}),
   };
   // A tab this toolkit just opened is a tab an agent is driving: light its grid tile now
   // rather than on the next call. No-op unless a grid watcher is running; never throws. The caption
@@ -217,31 +218,18 @@ export async function updateOrigin(
  * Record that a tab is being left open on purpose. Call it BEFORE showing or releasing the tab, so a
  * process killed in between leaves kept:true behind, never a wanted tab marked as a leftover. If the
  * change cannot be written the record is deleted instead: the tab then reads as unknown, which is
- * also left open. A no-op for a tab this toolkit did not open. Never throws.
+ * also left open. The use mark goes first: it holds for a tab this toolkit did not open and however
+ * the caller named the browser. Throws only UseMarkError, before anything happened to the tab.
  */
 export async function markKept(backend: LeaseBackend, targetId: string, why: KeptWhy): Promise<void> {
   // A popup's record may still be on its way to disk; marking before it lands would be lost.
   await popupsSettled();
+  if (backend !== "firefox") await markUsed([targetId]);
   try {
     // "shown" wins over "released": the person has seen the tab either way.
     await updateOrigin(backend, targetId, (r) => ({ ...r, kept: true, keptWhy: r.kept === true && r.keptWhy === "shown" ? "shown" : why }));
   } catch {
     await forgetOrigin(backend, targetId);
-  }
-}
-
-/**
- * Record that a tool may change this page. Call it BEFORE the tool runs. If the change cannot be
- * written the record is removed, or blanked when even that fails: without a readable record
- * close_page {ifUntouched} leaves the tab open. Never throws.
- */
-export async function markTouched(backend: LeaseBackend, targetId: string): Promise<void> {
-  if ((await readOrigin(backend, targetId))?.untouched !== true) return;
-  try {
-    await updateOrigin(backend, targetId, (r) => ({ ...r, untouched: false }));
-  } catch {
-    const file = originFile(backend, targetId);
-    await unlink(file).catch(() => writeFile(file, "").catch(() => undefined));
   }
 }
 
@@ -365,6 +353,7 @@ export async function listOrigins(
     }
     out.push({ backend: rec.backend, targetId: rec.targetId, label: rec.label, pid: rec.pid, createdAt: rec.createdAt, ...ownershipOf(rec) });
   }
+  if (opts.liveIds !== undefined && opts.liveBackend !== undefined && opts.liveBackend !== "firefox") await sweepMarks(opts.liveIds);
   return out;
 }
 
@@ -389,6 +378,23 @@ export async function originIndex(
   return index;
 }
 
+const tracking = new Set<Promise<void>>();
+
+/** Add the first document to a new tab's record once it is known, or stop tracking the tab. In the
+ *  background, because a slow page must not hold up new_page. */
+function finishTracking(driver: BrowserDriver, backend: LeaseBackend, targetId: string, complete: boolean): void {
+  const job: Promise<void> = (async () => {
+    const id = await driver.firstDocument!(targetId);
+    await updateOrigin(backend, targetId, ({ firstDocument: _, ...rec }) => (complete && id ? { ...rec, firstDocument: id } : rec));
+  })().catch(() => undefined).finally(() => tracking.delete(job));
+  tracking.add(job);
+}
+
+/** Resolves when every new tab's record is final. Bounded by the driver's own wait for the document. */
+export async function trackingSettled(): Promise<void> {
+  while (tracking.size) await Promise.all([...tracking]);
+}
+
 /**
  * Open a tab AND record its provenance. THE ONLY WAY THE TOOLKIT SHOULD CREATE
  * A PAGE. Both creation paths (new_page in shared-tools.ts, claim_page opening
@@ -405,6 +411,9 @@ export async function newTrackedPage(
   // exists, recorded after, so the MCP server can close it on exit. A focus:true tab is for the
   // human: not counted, and kept on exit. A no-op under the CLI.
   const slot = await reserveAgentTab(driver, backend, { forHuman: opts.focus === true, label: opts.label });
+  // A tab opened for the person, or by running code, is never closed by close_page {ifUntouched}.
+  const track = driver.firstDocument !== undefined && opts.focus !== true && !runsCode(opts.url);
+  const opened = track ? await announceOpening() : undefined;
   let page: PageInfo;
   try {
     // Background by default: only an explicit focus:true may switch the user's visible tab,
@@ -412,6 +421,7 @@ export async function newTrackedPage(
     page = await driver.newPage(opts.url, { focus: opts.focus === true && !focusDenied() });
   } catch (e) {
     slot.cancel();
+    await opened?.();
     throw e;
   }
   slot.commit(page.id);
@@ -419,8 +429,9 @@ export async function newTrackedPage(
   await recordOrigin(backend, page.id, {
     label: opts.label,
     ...(opts.focus === true ? { keptWhy: "shown" as const } : {}),
-    untouched: driver.closePageIfUntouched !== undefined && !runsCode(opts.url),
+    track,
   });
+  if (opened) finishTracking(driver, backend, page.id, await opened());
   // A hidden tab is in no window, so it has no tab strip to be grouped in.
   if (page.hidden !== true) scheduleGrouping(backend, page.id);
   return page;

@@ -181,10 +181,11 @@ async function mainFrame(conn: PageConnection): Promise<Frame> {
   return frameTree.frame;
 }
 
-async function activeTab(targetId: string, attach: Attach, signal: AbortSignal): Promise<boolean | undefined> {
+export async function activeTab(targetId: string, attach: Attach, signal: AbortSignal): Promise<boolean | undefined> {
   const worker = await liveTabGroupsHelper(signal);
   if (!worker) return undefined;
-  const conn = await attach(worker.id);
+  // The toolkit's own read. Without a name it would count as a tool running in a worker.
+  const conn = await withToolName("inspect_page_close_state", () => attach(worker.id));
   try {
     const { result, exceptionDetails } = await conn.send<{
       result?: { value?: boolean };

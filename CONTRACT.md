@@ -191,9 +191,16 @@ Chromium acknowledges `Page.close` before unloading the tab. The tool reports su
 
 ### Untouched close
 
-`close_page {ifUntouched:<documentId>}` is a guarded close with one more condition, in `src/cdp/untouchedClose.ts`. `whyKept` reads the origin record, starts a sleeping tab-groups helper with the target as host page (never installs it), and runs the page-close inspection. `whyKeptNow` then repeats the page read, the loader check and the record read on the closing session, as the last step before `Page.close`. Anything unknown is a reason to keep the tab: `status:"kept"`.
+`close_page {ifUntouched:<documentId>}` is a guarded close with one more condition, in `src/cdp/untouchedClose.ts`. `whyKept` reads the origin record, starts a sleeping tab-groups helper with the target as host page (never installs it), and runs the page-close inspection. `whyKeptNow` then asks again whether the tab is active and repeats the page read, the loader check, the history check and the record read on the closing session, as the last step before `Page.close`. Anything missing, late or unreadable is a reason to keep the tab: `status:"kept"`.
 
-The origin record's optional `untouched` is `true` only when `newTrackedPage` opened the tab on Chromium. `assertLeaseOk` sets it to `false` before a tool runs, unless `src/pageTouch.ts` lists the tool in `LEAVES_PAGE_ALONE`. A call with no tool name counts as a change. If the write fails, the record is removed. It never goes back to `true`, and listings don't show it. A new tool goes in exactly one of the two sets in `src/pageTouch.ts` (`test/page-touch.test.ts`); these are not `src/policy.ts`'s READ/MUTATING sets. A `javascript:` URL counts as a change in `navigate_page` and when opening a tab.
+Two facts must be on disk, both in the lease directory:
+
+- **The first document.** `newTrackedPage` writes the origin record with `firstDocument: null`, and replaces it with the loader id that `src/cdp/firstDocument.ts` saw, or removes the field. A record without it is never closable. A `focus:true` tab and a tab opened with a `javascript:` URL are not tracked. Listings don't show the field.
+- **No use mark** (`src/useMarks.ts`). `assertLeaseOk` writes `touched-<targetId>` before a tool runs, unless `src/pageTouch.ts` lists the tool in `LEAVES_PAGE_ALONE`. A call with no tool name counts as a change. The name carries no backend key, so it holds under every endpoint name, and it is written whether or not the tab has a record yet. Only ENOENT reads as "no mark". `markKept` writes it too. A frame marks its page; a worker, or a frame whose page is unknown, marks every tracked tab. A page marks only itself, also when its scripts then change another tab.
+
+If a mark can't be written and the tab is or may be tracked, the call throws `UseMarkError` before the tool acts. `opening-<uuid>` covers the time between asking the browser for a tab and having its record on disk: only a caller that can't write its mark waits for it, for at most 3.5 s and never for a dead owner on the same host. A creator whose own file is gone, or that took too long, doesn't track the tab. `listOrigins` with a live tab list removes marks older than a minute whose tab is gone from a non-empty listing of the same browser and has no record left.
+
+A new tool goes in exactly one of the two sets in `src/pageTouch.ts` (`test/page-touch.test.ts`); these are not `src/policy.ts`'s READ/MUTATING sets.
 
 ### Page-close inspection
 

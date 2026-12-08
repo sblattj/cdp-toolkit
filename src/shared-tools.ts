@@ -48,8 +48,7 @@ import {
 } from "./leases.ts";
 import { installBeacon, probeRendererActivity, rendererProbeSupported } from "./activity.ts";
 import { currentToolName, withToolName } from "./agent-grid/activity.ts";
-import { runsCode } from "./pageTouch.ts";
-import { markKept, markTouched, newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
+import { markKept, newTrackedPage, originIndex, readOrigin, recordOrigin, resolveLiveLabel, type PageOrigin } from "./origins.ts";
 import { forgetOwnedTab, markShownToHuman, moveOwnedTab } from "./ownedTabs.ts";
 import { scheduleGrouping } from "./tabGrouping.ts";
 import { isWorkerSelector, WORKER_SELECTOR_PAGE_ONLY_MESSAGE, WORKER_SELECTOR_UNSUPPORTED_MESSAGE } from "./workers.ts";
@@ -106,7 +105,9 @@ export async function resolvePage(driver: BrowserDriver, selector?: TargetSelect
   // return a non-page target off the `all:true` listing, whose id is absent
   // from `pages`, so passing pages' ids would report a perfectly healthy lease
   // as target-gone and wave the caller straight through it.
-  await assertLeaseOk(backendOf(driver), hit.id, { url: hit.url, title: hit.title });
+  await assertLeaseOk(backendOf(driver), hit.id, {
+    url: hit.url, title: hit.title, ...(hit.type !== undefined && hit.type !== "page" ? { reaches: "every" as const } : {}),
+  });
   return hit;
 }
 
@@ -713,8 +714,6 @@ export async function navigatePage(
 ): Promise<LegacyNavigateResult> {
   const mode = resolveNavigateMode(args);
   return withPage(driver, args.target, async (page) => {
-    // Any other navigation leaves the tab's "untouched" mark alone (pageTouch.ts).
-    if (runsCode(args.url)) await markTouched(backendOf(driver), page.info.id);
     const r = await page.navigate(mode.mode === "history" ? { ...args, history: mode.history } : args);
     return {
       url: r.url,

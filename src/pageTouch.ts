@@ -1,5 +1,5 @@
 /**
- * Which tools may change a page, for the "untouched" mark on a tab's origin record.
+ * Which tools may change a page, for the use marks in useMarks.ts.
  *
  * close_page {ifUntouched} closes a tab only if no tool that may change the page has run on it. The
  * browser can't answer that: page code run through evaluate_script can fill a field without user
@@ -9,14 +9,13 @@
  * is consulted, so a tool in neither, or a library call with no tool name, counts as a change.
  *
  * This is not policy.ts's READ/MUTATING split. evaluate_script is READ there by decision and a change
- * here. Navigation is MUTATING there, but it replaces the document and leaves no input behind.
+ * here. Navigation is a change in both: what a person did in the old document can live on in storage,
+ * and the browser's use signals start over with the new one.
  * evaluate_script is never tried with throwOnSideEffect first: an async function that returns a
  * thenable passes that check and runs the page's `then` after it ended.
  */
 export const LEAVES_PAGE_ALONE: ReadonlySet<string> = new Set([
   "list_pages", "new_page", "close_page", "select_page", "inspect_page_close_state",
-  // A javascript: URL runs code, so navigatePage and newTrackedPage handle that themselves.
-  "navigate_page",
   "wait_for", "take_snapshot", "take_screenshot", "list_contexts", "extract_page", "list_cookies",
   "list_console_messages", "get_console_message", "list_network_requests", "get_network_request",
   "performance_analyze_insight", "take_heapsnapshot", "list_mocks",
@@ -25,7 +24,7 @@ export const LEAVES_PAGE_ALONE: ReadonlySet<string> = new Set([
 ]);
 
 export const MAY_CHANGE_PAGE: ReadonlySet<string> = new Set([
-  "evaluate_script",
+  "evaluate_script", "navigate_page",
   "click", "hover", "drag", "scroll", "dispatch_mouse", "click_focus_gated", "focus_emulation",
   "fill", "fill_form", "type_text", "press_key", "upload_file", "handle_dialog",
   "set_cookie", "delete_cookies", "grant_permissions", "wait_for_download",

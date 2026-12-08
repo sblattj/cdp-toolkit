@@ -5,6 +5,9 @@
  */
 import type { CdpResponse, Target, TargetSelector } from "./types.ts";
 import { assertLeaseOk, chromeLeaseBackend } from "./leases.ts";
+import { currentToolName } from "./agent-grid/activity.ts";
+import { mayChangePage } from "./pageTouch.ts";
+import { markUsed } from "./useMarks.ts";
 import { resolveLiveLabel } from "./origins.ts";
 import { currentEndpoint, defaultEndpoint, DEFAULT_CDP_BASE } from "./endpoints.ts";
 import {
@@ -374,7 +377,12 @@ export async function resolveTarget(selector: TargetSelector, opts: {
   // garbage that the page-only reap set can never collect. It also cannot be
   // used to sneak past a lease: a worker is not a tab, so there is no tab
   // someone else holds that this could reach.
-  if (isWorkerTargetType(hit.type)) return hit;
+  // It can message any page of its origin, and an extension's worker any tab, so a tool that may
+  // change a page marks every tracked tab (useMarks.ts).
+  if (isWorkerTargetType(hit.type)) {
+    if (mayChangePage(currentToolName())) await markUsed("every");
+    return hit;
+  }
   // THE Chrome choke point. Every tool reaches a page through here, so a tool
   // added after this shipped is protected with no action from its author.
   //
@@ -384,8 +392,21 @@ export async function resolveTarget(selector: TargetSelector, opts: {
   // target we just resolved. Passing it would only suggest a check is happening
   // that is not. target-gone earns its keep on claim, and on a list_leases
   // reap, where a record's id may genuinely be absent from the browser.
-  await assertLeaseOk(chromeLeaseBackend(), hit.id, { lease: opts.lease, url: hit.url, title: hit.title });
+  await assertLeaseOk(chromeLeaseBackend(), hit.id, { lease: opts.lease, url: hit.url, title: hit.title, reaches: tabsReachedFrom(hit, targets) });
   return hit;
+}
+
+/** The tab a frame is in, or every tab when the listing does not say. Target.getTargets reports an
+ *  opener, not the owning page, so only the HTTP listing (which has page sockets) is followed. */
+function tabsReachedFrom(hit: Target, targets: readonly Target[]): readonly string[] | "every" {
+  let at: Target | undefined = hit;
+  for (let depth = 0; at && depth < 20; depth++) {
+    if (at.type === "page") return [at.id];
+    if (at.type !== "iframe" || !at.webSocketDebuggerUrl) return "every";
+    const parentId: string | undefined = at.parentId;
+    at = targets.find((t) => t.id === parentId);
+  }
+  return "every";
 }
 
 async function pickTarget(targets: Target[], selector: TargetSelector): Promise<Target> {

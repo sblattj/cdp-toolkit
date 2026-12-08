@@ -30,6 +30,7 @@ import { toolAvailability } from "./capabilities.ts";
 import { assertFirefoxToolArgs, FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, withLeaseScope } from "./leases.ts";
 import { groupingSettled } from "./tabGrouping.ts";
+import { trackingSettled } from "./origins.ts";
 import { withToolName } from "./agent-grid/activity.ts";
 import { ENDPOINTS_FIREFOX_MESSAGE, stripEndpointArgs, usesEndpointArgs, withEndpointScope } from "./endpoints.ts";
 import { MANIFEST } from "./manifest.ts";
@@ -436,7 +437,8 @@ export async function exitAfterFlush(code: number): Promise<never> {
   for (const stream of streams) stream.on("error", () => process.exit(code));
   await Promise.all(pendingWrites);
   // The result is already printed; a tab this call opened may still be joining its group (CDP_TAB_GROUPS).
-  await groupingSettled(GROUPING_EXIT_WAIT_MS);
+  // The same goes for its record getting the first document.
+  await Promise.all([groupingSettled(GROUPING_EXIT_WAIT_MS), trackingSettled()]);
   await Promise.all(streams.map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
   process.exit(code);
 }

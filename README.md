@@ -550,14 +550,28 @@ The tool releases the lease on confirmed success. After dispatch, each unsuccess
 
 To clean up idle agent tabs, inspect the tab, then pass its `documentId` as `ifUntouched`: `cdp close_page --target <targetId> --ifUntouched <documentId>`. Chromium only. The check runs again inside that call, right before a guarded close. The tab closes only if all of this holds:
 
-- It still shows the same document and is not the active tab in its window.
-- This toolkit opened it, and no tool that may change a page has run on it since. `evaluate_script` counts as one, whatever the script does, because a script can fill a field without leaving a trace the browser reports.
-- It was never on screen and received no input. A tab opened or shown with `focus: true` stays open.
+- It still shows the first document it loaded, the one you inspected, has one history entry, and is not the active tab in its window.
+- This toolkit opened it in the background, and no tool that may change a page has run on it since. `navigate_page` counts as one, reloads included. So does `evaluate_script`, whatever the script does, because a script can fill a field without leaving a trace the browser reports.
+- Its document was never on screen and received no input. A tab opened or shown with `focus: true`, or released with `release_page {close: false}`, stays open.
 - No text field holds text, and there is no editor, embedded document, closed shadow root, changed control or playing media. `scripted-page` and `unload-listener` alone don't keep it open.
 
 Otherwise the tab stays open and the reply is `success: false`, `status: "kept"` and a `reason`. The same goes for anything the tool can't read, including the active tab when the tab-groups helper isn't installed. The call starts an installed helper that is asleep, and never installs one.
 
-The record covers tabs opened by this version or later, and calls made through this toolkit. An older toolkit process or another debugger client on the same browser doesn't write to it, so don't use `ifUntouched` on tabs those also drive. The `notObserved` list below applies here too: a page's own background work can end with the tab.
+A tab whose first document can't be identified stays open too, for example a page that takes longer than about two seconds to answer.
+
+A tool run in a frame counts for the tab it is in. A tool run in a worker, or in a frame whose tab is unknown, counts for every tab tracked at that moment.
+
+Use is recorded in a file per tab in `CDP_ARTIFACT_DIR`, before the tool runs. If that file can't be written for a tab that is still tracked as untouched, the tool is refused before it does anything. The error names the file and says what to fix. Tools on other tabs run as before.
+
+Some use isn't recorded. Don't use `ifUntouched` on tabs that any of these may also change:
+
+- a toolkit process with another `CDP_ARTIFACT_DIR`
+- a toolkit process older than this version
+- another debugger client
+- another tab: a tool that runs in one tab counts only for that tab, even if the page then changes a second tab, for example through `BroadcastChannel`, storage events or `window.opener`
+- code you left running in a worker, which changes a tab opened later
+
+The `notObserved` list below applies here too: a page's own background work can end with the tab.
 
 ### Inspect a page before closing
 

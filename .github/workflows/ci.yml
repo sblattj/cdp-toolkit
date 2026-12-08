@@ -95,6 +95,16 @@ jobs:
         timeout-minutes: 2
         env:
           CHROME_BIN: google-chrome
+      - name: Untouched close smoke
+        run: bash test/guarded-close-smoke.sh untouched-close-smoke
+        timeout-minutes: 4
+        env:
+          CHROME_BIN: google-chrome
+      - name: Used tabs stay open smoke
+        run: bash test/guarded-close-smoke.sh untouched-close-used-smoke
+        timeout-minutes: 4
+        env:
+          CHROME_BIN: google-chrome
 
   runtime:
     name: MCP server under bun + node

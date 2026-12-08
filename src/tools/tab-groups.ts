@@ -42,6 +42,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CdpError, listTargets, openBrowser, withPage } from "../client.ts";
+import { withToolName } from "../agent-grid/activity.ts";
 import { currentEndpoint } from "../endpoints.ts";
 
 /** Artifact root, captured at import like every other module here (screencast, heap, ...). */
@@ -392,7 +393,8 @@ async function writeHelper(): Promise<void> {
 }
 
 async function evalIn(workerId: string, expression: string): Promise<unknown> {
-  return withPage(workerId, async (conn) => {
+  // The helper only groups tabs. Under the caller's tool name this would count as page use (useMarks.ts).
+  return withToolName("list_tab_groups", () => withPage(workerId, async (conn) => {
     const r = await conn.send<{
       result?: { value?: unknown };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
@@ -403,7 +405,7 @@ async function evalIn(workerId: string, expression: string): Promise<unknown> {
       throw new Error(d.split("\n")[0]!.replace(/^Error: /, ""));
     }
     return r.result?.value;
-  });
+  }));
 }
 
 /**
