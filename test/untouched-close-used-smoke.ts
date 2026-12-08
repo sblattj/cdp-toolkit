@@ -62,10 +62,17 @@ function cli(args: string[], extra: Record<string, string> = {}, prefix: string[
   return { status: r.status, text: (r.stdout + r.stderr).trim() };
 }
 const DRAFT = ["evaluate_script", "--expression", "window.draft = 'x'", "--target"];
+/** The browser sometimes reports "reload" for a new tab, which keeps it. Such a tab can't serve as an unused one. */
 const open = async (name = "app") => {
-  const { targetId } = await call<{ targetId: string }>("new_page", { url: at(name) });
-  await delay(600);
-  return targetId;
+  for (let retry = 1; ; retry++) {
+    const { targetId } = await call<{ targetId: string }>("new_page", { url: at(name) });
+    await delay(600);
+    const { entries } = await raw(targetId, (send) => send<{ entries: Array<{ transitionType?: string }> }>("Page.getNavigationHistory"));
+    if (entries[0]?.transitionType !== "reload") return targetId;
+    assert.ok(retry <= 5, "every new tab reads as reloaded");
+    console.log(`RETRY ${retry} the new tab reads as reloaded`);
+    await call("close_page", { target: targetId });
+  }
 };
 async function raw<T>(id: string, fn: (send: <R>(method: string, params?: Record<string, unknown>) => Promise<R>) => Promise<T>): Promise<T> {
   const conn = await openBrowser();
@@ -115,7 +122,7 @@ function check(what: string, ok: boolean, detail: unknown): void {
 }
 
 const USED = /tool that may change/;
-const MOVED = /navigated since|more than one history/;
+const MOVED = /navigated since|exactly one history|opened by another page/;
 const cases: Record<string, () => Promise<void>> = {
   async control() {
     await verdict("control, nobody used it", await open(), "closed");

@@ -191,7 +191,7 @@ Chromium acknowledges `Page.close` before unloading the tab. The tool reports su
 
 ### Untouched close
 
-`close_page {ifUntouched:<documentId>}` is a guarded close with one more condition, in `src/cdp/untouchedClose.ts`. `whyKept` reads the origin record, starts a sleeping tab-groups helper with the target as host page (never installs it), and runs the page-close inspection. `whyKeptNow` then asks again whether the tab is active and repeats the page read, the loader check, the history check and the record read on the closing session, as the last step before `Page.close`. Anything missing, late or unreadable is a reason to keep the tab: `status:"kept"`.
+`close_page {ifUntouched:<documentId>}` is a guarded close with one more condition, in `src/cdp/untouchedClose.ts`. `whyKept` reads the origin record, starts a sleeping tab-groups helper with the target as host page (never installs it), and runs the page-close inspection. `whyKeptNow` then asks again whether the tab is active and repeats the page read, the loader check, the history check and the record read on the closing session, as the last step before `Page.close`. The history check needs exactly one entry, and its `transitionType` must be `auto_toplevel`. A form result (`form_submit`), a page the first one went on to (`link`), a reload (`reload`, which a plain new tab sometimes reads too) and any other value keep the tab. Anything missing, late or unreadable is a reason to keep the tab: `status:"kept"`.
 
 Two facts must be on disk, both in the lease directory:
 

@@ -1,6 +1,8 @@
 /** Run with: CHROME_BIN=... bash test/guarded-close-smoke.sh untouched-close-smoke */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
@@ -25,6 +27,8 @@ const pages: Record<string, string> = {
   prefilled: "<!doctype html><input value=text>",
   editor: "<!doctype html><div contenteditable>x</div>",
   frame: "<!doctype html><iframe src=/app></iframe>",
+  post: "<!doctype html><form id=f method=post action=/result></form><script>f.submit()</script>",
+  moved: "<!doctype html><script>location.replace('/app')</script>",
 };
 const fixture = Bun.serve({
   hostname: "127.0.0.1", port: 0,
@@ -46,10 +50,17 @@ async function call<T>(name: string, args: Record<string, unknown> = {}): Promis
 const NOT_READ = /^(Could not be determined|Whether the tab is active could not|The first document in the tab is not recorded yet)/;
 const pass = (what: string) => console.log(`PASS ${what}`);
 const alive = async (id: string) => (await listTargets()).some((t) => t.id === id);
+/** The browser sometimes reports "reload" for a new tab, which keeps it. Such a tab can't serve as an unused one. */
 const open = async (name = "app") => {
-  const { targetId } = await call<{ targetId: string }>("new_page", { url: at(name) });
-  await delay(300);
-  return targetId;
+  for (let retry = 1; ; retry++) {
+    const { targetId } = await call<{ targetId: string }>("new_page", { url: at(name) });
+    await delay(300);
+    const { entries } = await withRaw(targetId, (send) => send<{ entries: Array<{ transitionType?: string }> }>("Page.getNavigationHistory"));
+    if (entries[0]?.transitionType !== "reload") return targetId;
+    assert.ok(retry <= 5, "every new tab reads as reloaded");
+    console.log(`RETRY ${retry} the new tab reads as reloaded`);
+    await call("close_page", { target: targetId });
+  }
 };
 const inspect = async (target: string) => {
   for (let retry = 1; ; retry++) {
@@ -174,6 +185,28 @@ try {
     await kept(name, id, await inspect(id), reason);
   }
 
+  // A page that leaves at once can be gone before the toolkit's first look, which then records the next
+  // document as the first. That is a race, so the record is set to its bad outcome here.
+  for (const [name, path] of [["post", "/result"], ["moved", "/app"]] as const) {
+    id = await open(name);
+    for (let i = 0; i < 40 && !(await listTargets()).some((t) => t.id === id && new URL(t.url).pathname === path); i++) await delay(50);
+    documentId = await inspect(id);
+    const file = join(process.env.CDP_ARTIFACT_DIR!, `origin-chrome-${id}.json`);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), firstDocument: documentId }));
+    await kept(`${name}: the page went on by itself`, id, documentId, name === "post" ? /submitted form/ : /another page/);
+  }
+
+  // A form result that was reloaded over the debugger no longer reads as one.
+  id = await open("post");
+  for (let i = 0; i < 40 && !(await listTargets()).some((t) => t.id === id && new URL(t.url).pathname === "/result"); i++) await delay(50);
+  const posted = await inspect(id);
+  await withRaw(id, (send) => send("Page.reload"));
+  for (let i = 0; i < 40 && (documentId = await inspect(id)) === posted; i++) await delay(50);
+  assert.notEqual(documentId, posted, "the form result was reloaded");
+  const reloaded = join(process.env.CDP_ARTIFACT_DIR!, `origin-chrome-${id}.json`);
+  writeFileSync(reloaded, JSON.stringify({ ...JSON.parse(readFileSync(reloaded, "utf8")), firstDocument: documentId }));
+  await kept("post: the form result was reloaded", id, documentId, /may have been reloaded/);
+
   // Another debugger client: no record, so the browser's own signals have to catch it.
   id = await open();
   documentId = await inspect(id);
@@ -223,17 +256,37 @@ try {
   assert.deepEqual(late, { success: false, status: "kept", reason: "A text field on the page holds text." });
   assert.ok(await alive(id));
   pass("kept: a change between the inspection and the close");
+
+  // The history can't be read, or doesn't say how the page was loaded.
+  id = await open();
+  documentId = await inspect(id);
+  const history: Array<[string, () => Promise<unknown>]> = [
+    ["fails", () => Promise.reject(new Error("no history"))],
+    ["is empty", async () => ({ entries: [] })],
+    ["has no type", async () => ({ entries: [{}] })],
+    ["has an unknown type", async () => ({ entries: [{ transitionType: "new_kind" }] })],
+  ];
+  const withHistory = (read?: () => Promise<unknown>) => closeRespectingBeforeUnload(id, (send) => whyKeptNow(
+    (method, params) => (read && method === "Page.getNavigationHistory" ? read() as Promise<never> : send(method, params)), id, documentId));
+  for (const [what, read] of history) {
+    const res = await withHistory(read);
+    assert.equal(res.success ? "closed" : res.status, "kept", `history ${what}: ${JSON.stringify(res)}`);
+    assert.ok(await alive(id), `history ${what}: still open`);
+    pass(`kept: the history ${what} (${res.success ? "" : res.reason})`);
+  }
+  assert.deepEqual(await withHistory(), { success: true });
+  pass("closed: the same tab with its real history");
 } finally {
   await client.close();
   fixture.stop();
 }
 
 /** A debugger session that goes around the toolkit's gate, as another client would. */
-async function withRaw(targetId: string, fn: (send: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => Promise<unknown>): Promise<void> {
+async function withRaw<T>(targetId: string, fn: (send: <R>(method: string, params?: Record<string, unknown>) => Promise<R>) => Promise<T>): Promise<T> {
   const conn = await openBrowser();
   try {
     const { sessionId } = await conn.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-    await fn((method, params = {}) => conn.send(method, params, { sessionId }));
+    return await fn((method, params = {}) => conn.send(method, params, { sessionId }));
   } finally {
     conn.close();
   }

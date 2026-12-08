@@ -550,7 +550,7 @@ The tool releases the lease on confirmed success. After dispatch, each unsuccess
 
 To clean up idle agent tabs, inspect the tab, then pass its `documentId` as `ifUntouched`: `cdp close_page --target <targetId> --ifUntouched <documentId>`. Chromium only. The check runs again inside that call, right before a guarded close. The tab closes only if all of this holds:
 
-- It still shows the first document it loaded, the one you inspected, has one history entry, and is not the active tab in its window.
+- It still shows the first document it loaded, the one you inspected, has one history entry, and is not the active tab in its window. The result of a submitted form stays open, and so does a page that another page in the tab went on to by script or link, or one the browser reports as reloaded. The browser sometimes reports that for a new tab too, which then stays open. A server redirect is fine.
 - This toolkit opened it in the background, and no tool that may change a page has run on it since. `navigate_page` counts as one, reloads included. So does `evaluate_script`, whatever the script does, because a script can fill a field without leaving a trace the browser reports.
 - Its document was never on screen and received no input. A tab opened or shown with `focus: true`, or released with `release_page {close: false}`, stays open.
 - No text field holds text, and there is no editor, embedded document, closed shadow root, changed control or playing media. `scripted-page` and `unload-listener` alone don't keep it open.

@@ -21,6 +21,11 @@ const RULED_OUT = new Set(["scripted-page", "unload-listener"]);
 
 const OTHER_DOCUMENT = "The tab no longer shows the inspected document.";
 
+/** How the browser reports the load of a newly opened tab. A page that leaves by itself can be gone before the
+ *  first look (firstDocument.ts), but then reads "form_submit" or "link". A plain new tab sometimes reads "reload",
+ *  but so does a form result that was reloaded over the debugger, so "reload" keeps the tab. */
+const FIRST_LOAD = "auto_toplevel";
+
 const ACTIVE = "The tab is the active tab in its window.";
 
 const USED = "A tool that may change the page has run on this tab, or the proof that none has is gone.";
@@ -87,8 +92,13 @@ export async function whyKeptNow(send: SessionSend, targetId: string, documentId
   if (reason) return reason;
   if ((await frame()).loaderId !== documentId) return OTHER_DOCUMENT;
   // The back/forward cache can bring the first document back, with its id, after others were used.
-  const { entries } = await send<{ entries: unknown[] }>("Page.getNavigationHistory");
-  if (entries.length !== 1) return "The tab has more than one history entry.";
+  const { entries } = await send<{ entries: Array<{ transitionType?: string }> }>("Page.getNavigationHistory");
+  if (entries.length !== 1) return "The tab does not have exactly one history entry.";
+  const how = entries[0]!.transitionType;
+  if (how === "form_submit") return "The page is the result of a submitted form.";
+  if (how === "link") return "The page was opened by another page in the tab.";
+  if (how === "reload") return "The page may have been reloaded.";
+  if (how !== FIRST_LOAD) return "How the page was loaded could not be determined.";
   return recordReason(targetId, documentId);
 }
 
