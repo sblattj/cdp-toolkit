@@ -123,14 +123,22 @@ try {
   await closes("through call_tool", id, documentId, (args) => call<Closed>("call_tool", { name: "close_page", arguments: args }));
 
   const helper = async () => (await listTargets()).find((t) => t.type === "service_worker" && t.url.startsWith("chrome-extension://"));
+  // After Target.closeTarget, Chrome 158 on Linux still listed the worker. The ServiceWorker domain needs a page session.
+  const stopHelper = async (pageId: string) => {
+    const conn = await openBrowser();
+    try {
+      const { sessionId } = await conn.send<{ sessionId: string }>("Target.attachToTarget", { targetId: pageId, flatten: true });
+      await conn.send("ServiceWorker.enable", {}, { sessionId });
+      await conn.send("ServiceWorker.stopAllWorkers", {}, { sessionId });
+      for (let i = 0; i < 100 && await helper(); i++) await delay(50);
+    } finally {
+      conn.close();
+    }
+  };
   id = await open();
   documentId = await inspect(id);
-  const running = await helper();
-  assert.ok(running, "the helper runs before it is stopped");
-  const stopper = await openBrowser();
-  await stopper.send("Target.closeTarget", { targetId: running.id });
-  stopper.close();
-  for (let i = 0; i < 40 && await helper(); i++) await delay(50);
+  assert.ok(await helper(), "the helper runs before it is stopped");
+  await stopHelper(id);
   assert.equal(await helper(), undefined, "the helper is asleep");
   const asleep = await call<{ active: unknown }>("inspect_page_close_state", { target: id });
   assert.equal(asleep.active, "unknown", "the inspection alone does not wake it");

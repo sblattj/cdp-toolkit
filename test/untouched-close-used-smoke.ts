@@ -216,7 +216,10 @@ const cases: Record<string, () => Promise<void>> = {
   async "person used it, then the page replaced itself"() {
     const id = await personUsed();
     await read(id, "setTimeout(() => location.replace('/two'), 50); 0");
-    await delay(900);
+    // A background tab's timers can be held back for a second or more.
+    const replaced = async () => (await read(id, "document.readyState + location.pathname").catch(String)) === "complete/two";
+    for (let i = 0; i < 100 && !(await replaced()); i++) await delay(100);
+    assert.ok(await replaced(), "the page replaced itself");
     assert.equal(await read(id, "sessionStorage.draft"), "typed");
     await verdict("person used it, then the page replaced itself", id, "kept", MOVED);
   },
