@@ -85,6 +85,16 @@ jobs:
       - run: bun run browser-ws:wedge
         env:
           CHROME_BIN: google-chrome
+      - name: Guarded close smoke
+        run: bash test/guarded-close-smoke.sh
+        timeout-minutes: 2
+        env:
+          CHROME_BIN: google-chrome
+      - name: Read-only close inspection smoke
+        run: bash test/guarded-close-smoke.sh inspect-page-close-state-smoke
+        timeout-minutes: 2
+        env:
+          CHROME_BIN: google-chrome
 
   runtime:
     name: MCP server under bun + node

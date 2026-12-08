@@ -6,8 +6,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { BASE, listTargets, openBrowser, openPage } from "../src/client.ts";
-import { readLease } from "../src/leases.ts";
+import { BASE, CdpConnection, listTargets, openBrowser, openPage } from "../src/client.ts";
+import { TOOLS } from "../src/index.ts";
+import { readLease, withLeaseScope } from "../src/leases.ts";
 
 declare const Bun: {
   serve(opts: { hostname: string; port: number; fetch(req: Request): Response }): { port: number; stop(): void };
@@ -23,7 +24,9 @@ const fixture = Bun.serve({
     const route = new URL(req.url).pathname;
     const handler = route === "/dirty"
       ? "event.preventDefault(); event.returnValue = '';"
-      : route === "/slow-unload" ? "const stop = Date.now() + 6000; while (Date.now() < stop) {}" : "";
+      : route === "/slow-unload"
+      ? "testUnload('entered'); const stop = Date.now() + 6000; while (Date.now() < stop) {}"
+      : route === "/slow-cancel" ? "const stop = Date.now() + 4500; while (Date.now() < stop) {} event.preventDefault();" : "";
     const script = handler ? `addEventListener('beforeunload', event => { ${handler} });` : "";
     return new Response(`<p>Guarded close fixture</p><input id="draft"><script>
       document.querySelector('input').addEventListener('input', event => window.trustedInput = event.isTrusted);
@@ -77,6 +80,57 @@ async function keepsLease(tab: Tab, nonce: string | undefined): Promise<void> {
   assert.equal((await readLease("chrome", tab.targetId))?.nonce, nonce);
 }
 
+async function closeWithLateAlert(answerBeforeDeadline: boolean): Promise<void> {
+  const tab = await open("/clean");
+  const observer = (await openPage(tab.targetId, { lease: tab.lease })).conn;
+  const originalSend = CdpConnection.prototype.send;
+  try {
+    await observer.send("Page.enable");
+    const shown = observer.waitFor("Page.javascriptDialogOpening", undefined, 3_000);
+    const alertShown = Promise.withResolvers<void>();
+    const allowDispatch = Promise.withResolvers<void>();
+    CdpConnection.prototype.send = async function<T>(method: string, params?: Record<string, unknown>, options?: { timeoutMs?: number; sessionId?: string }) {
+      if (method !== "Page.close") return originalSend.call(this, method, params, options) as Promise<T>;
+      await observer.send("Runtime.evaluate", { expression: "setTimeout(() => alert('late dialog'), 0)" });
+      await shown;
+      alertShown.resolve();
+      if (answerBeforeDeadline) await allowDispatch.promise;
+      return originalSend.call(this, method, params, options) as Promise<T>;
+    };
+    let finished = false;
+    const pending = withLeaseScope(tab.lease, () => TOOLS.close_page({ ...tabArgs(tab), ...guarded }))
+      .then((result) => result as Close)
+      .finally(() => { finished = true; });
+    await Promise.race([alertShown.promise, pending]);
+    if (answerBeforeDeadline) {
+      await delay(150);
+      const returnedEarly = finished;
+      await observer.send("Page.handleJavaScriptDialog", { accept: false });
+      allowDispatch.resolve();
+      const result = await pending;
+      assert.equal(returnedEarly, false, "the close returned before anyone answered the late alert");
+      assert.ok(result.success || result.status === "unconfirmed", JSON.stringify(result));
+      if (result.success) assert.equal(await present(tab.targetId), false);
+      pass("late alert answered before the deadline reconciles without returning a stale dialog");
+    } else {
+      const result = await pending;
+      assert.equal(result.success, true, JSON.stringify(result));
+      assert.equal(await present(tab.targetId), false);
+      assert.equal(await readLease("chrome", tab.targetId), undefined);
+      pass("late alert followed by exact target destruction confirms close and releases its lease");
+    }
+  } finally {
+    CdpConnection.prototype.send = originalSend;
+    observer.close();
+    if (await present(tab.targetId)) {
+      // The target can disappear between listing and force-close after Page.close.
+      await tool("close_page", tabArgs(tab)).catch(async (error: unknown) => {
+        if (await present(tab.targetId)) throw error;
+      });
+    }
+  }
+}
+
 try {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [mcpPath], env }));
   const schema = (await client.listTools()).tools.find((tool) => tool.name === "close_page")?.inputSchema;
@@ -113,6 +167,13 @@ try {
   await keepsLease(protectedTab, nonce);
   pass("call_tool dismisses beforeunload and leaves the exact tab usable with its trusted input and lease");
 
+  const competing = await Promise.all([1, 2].map(() => tool<Close>("close_page", { ...tabArgs(protectedTab), ...guarded })));
+  assert.ok(competing.some(({ status }) => status === "canceled"));
+  assert.ok(competing.every(({ status }) => status === "canceled" || status === "unconfirmed"), JSON.stringify(competing));
+  assert.equal(await present(protectedTab.targetId), true);
+  await keepsLease(protectedTab, nonce);
+  pass("overlapping guarded closes reconcile after the same beforeunload prompt is answered");
+
   assert.deepEqual(await tool("close_page", tabArgs(protectedTab)), {
     closed: protectedTab.targetId, success: true, leaseReleased: true,
   });
@@ -129,12 +190,36 @@ try {
   const cliTab = await open("/dirty", false);
   await dirty(cliTab);
   const cli = JSON.parse(execFileSync(process.execPath, [
-    cliPath, "close_page", "--target", cliTab.targetId, "--respectBeforeUnload",
+    cliPath, "close_page", "--target", cliTab.targetId, "--respectBeforeUnload=true",
   ], { encoding: "utf8", timeout: 8_000 })) as Close;
   assert.equal(cli.status, "canceled");
   assert.equal(await evaluate(cliTab, "document.querySelector('input').value"), "unsaved draft");
   pass("CLI boolean flag preserves a dirty tab and leaves it responsive");
+  const typo = { ...tabArgs(cliTab), respectBeforeunload: true };
+  for (const [name, args] of [
+    ["close_page", typo],
+    ["call_tool", { name: "close_page", arguments: typo }],
+    ["call_tool", { name: "close_page", arguments: tabArgs(cliTab), respectBeforeUnload: true }],
+  ] as const) {
+    const invalid = await rpc(name, args);
+    assert.ok(invalid.isError);
+    assert.match(invalid.text, /unknown argument.*respectBeforeUnload/i);
+    assert.match(invalid.text, /respectBeforeUnload/);
+  }
+  await assert.rejects(
+    async () => TOOLS.close_page(typo as Parameters<typeof TOOLS.close_page>[0]),
+    /unknown argument.*respectBeforeUnload/,
+  );
+  for (const extra of ["--respectBeforeunload=true", "respectBeforeUnload=true"]) {
+    const invalid = spawnSync(process.execPath, [cliPath, "close_page", "--target", cliTab.targetId, extra], { encoding: "utf8", timeout: 4_000 });
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /respectBeforeUnload/);
+  }
+  assert.equal(await present(cliTab.targetId), true);
+  pass("direct MCP, call_tool, CLI and library reject unknown arguments and name respectBeforeUnload");
   await tool("close_page", tabArgs(cliTab));
+  await closeWithLateAlert(false);
+  await closeWithLateAlert(true);
 
   const modal = await open("/clean");
   const modalNonce = (await readLease("chrome", modal.targetId))?.nonce;
@@ -186,13 +271,32 @@ try {
   const slow = await open("/slow-unload");
   await dirty(slow);
   const slowNonce = (await readLease("chrome", slow.targetId))?.nonce;
-  const result = await tool<Close>("close_page", { ...tabArgs(slow), ...guarded });
-  assert.equal(result.success, false);
+  const browser = await openBrowser();
+  await browser.send("Target.setDiscoverTargets", { discover: true });
+  const { browserContextId } = await browser.send<{ browserContextId: string }>("Target.createBrowserContext");
+  const unrelated = await browser.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", browserContextId });
+  const slowObserver = (await openPage(slow.targetId, { lease: slow.lease })).conn;
+  let result: Close;
+  try {
+    await slowObserver.send("Runtime.enable");
+    await slowObserver.send("Runtime.addBinding", { name: "testUnload" });
+    const entered = slowObserver.waitFor("Runtime.bindingCalled", undefined, 3_000);
+    const pending = tool<Close>("close_page", { ...tabArgs(slow), ...guarded });
+    await entered;
+    const destroyed = browser.waitFor("Target.targetDestroyed", (event) => event.targetId === unrelated.targetId, 2_500);
+    await browser.send("Target.closeTarget", unrelated);
+    await destroyed;
+    result = await pending;
+  } finally {
+    slowObserver.close();
+    await browser.send("Target.disposeBrowserContext", { browserContextId }).finally(() => browser.close());
+  }
+  assert.equal(result.success, false, JSON.stringify(result));
   assert.equal(result.status, "unconfirmed");
   assert.match(result.reason ?? "", /may still finish/);
   assert.equal(await present(slow.targetId), true);
   await keepsLease(slow, slowNonce);
-  pass("deadline returns unconfirmed while the slow unload target and its lease still exist");
+  pass("unrelated destruction cannot confirm the slow close; deadline leaves the exact target and lease present");
 
   for (let attempt = 0; attempt < 50 && await present(slow.targetId); attempt++) await delay(100);
   assert.equal(await present(slow.targetId), false);
@@ -200,6 +304,18 @@ try {
   assert.ok(recheck.isError);
   assert.match(recheck.text, /no target with id/);
   pass("Chromium completes the same close later and a repeat reports the target missing");
+
+  const slowCancel = await open("/slow-cancel");
+  await dirty(slowCancel);
+  const slowCancelNonce = (await readLease("chrome", slowCancel.targetId))?.nonce;
+  const slowCancelResult = await tool<Close>("close_page", { ...tabArgs(slowCancel), ...guarded });
+  assert.equal(slowCancelResult.status, "unconfirmed");
+  assert.equal(await present(slowCancel.targetId), true);
+  await delay(2_500);
+  assert.equal(await present(slowCancel.targetId), true);
+  await keepsLease(slowCancel, slowCancelNonce);
+  pass("a slow handler can prevent the close after the tool returns unconfirmed");
+  await tool("close_page", tabArgs(slowCancel));
 
   const firefoxEndpoint = `ws://127.0.0.1:${fixture.port}/not-a-bidi-endpoint`;
   const firefox = new Client({ name: "guarded-close-firefox-smoke", version: "0.0.0" });
@@ -225,12 +341,12 @@ try {
     await firefox.close();
   }
 
-  const browser = await openBrowser();
+  const versionBrowser = await openBrowser();
   try {
-    const version = await browser.send<{ product: string }>("Browser.getVersion");
+    const version = await versionBrowser.send<{ product: string }>("Browser.getVersion");
     console.log(`Browser ${version.product}`);
   } finally {
-    browser.close();
+    versionBrowser.close();
   }
 } finally {
   await client.close();

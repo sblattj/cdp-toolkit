@@ -1,12 +1,14 @@
-import { openPage, type PageConnection } from "../client.ts";
+import { openPage, TargetSelectionError, type PageConnection } from "../client.ts";
 import { LeaseConflictError } from "../leases.ts";
 import { liveTabGroupsHelper } from "./tab-groups.ts";
 
 const INSPECTION_MS = 2_500;
 const COMMAND_MS = 1_000;
 
-type Blocker = "author-closed-shadow" | "embedded-document" | "editor" | "unload-listener" | "scripted-page";
-type Unknown = { field: "documentId" | "active" | "dom" | "unloadListeners"; reason: string };
+type Blocker = "author-closed-shadow" | "embedded-document" | "editor" | "unload-listener" | "scripted-page" | "changed-form-control" | "playing-media";
+const CHECKS = ["documentId", "active", "dom", "unloadListeners", "formState", "media"] as const;
+const NOT_OBSERVED = Object.freeze(["script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners"] as const);
+type Unknown = { field: typeof CHECKS[number]; reason: string };
 
 interface Inspection {
   targetId: string | null;
@@ -14,6 +16,7 @@ interface Inspection {
   active: boolean | "unknown";
   blockers: Blocker[];
   unknown: Unknown[];
+  notObserved: typeof NOT_OBSERVED;
 }
 
 interface Frame {
@@ -26,6 +29,7 @@ interface Frame {
 
 interface DocumentNode {
   nodeName: string;
+  localName?: string;
   shadowRootType?: "user-agent" | "open" | "closed";
   attributes?: string[];
   children?: DocumentNode[];
@@ -37,7 +41,7 @@ interface DocumentNode {
 function incomplete(targetId: string | null, reason: string): Inspection {
   return {
     targetId, documentId: null, active: "unknown", blockers: [],
-    unknown: (["documentId", "active", "dom", "unloadListeners"] as const).map((field) => ({ field, reason })),
+    unknown: CHECKS.map((field) => ({ field, reason })), notObserved: NOT_OBSERVED,
   };
 }
 
@@ -48,7 +52,7 @@ function inspectDom(root: DocumentNode, blockers: Set<Blocker>): void {
     // Native form controls often have a user-agent root. It is not author content.
     if (node.shadowRootType === "user-agent") continue;
     if (node.shadowRootType === "closed") blockers.add("author-closed-shadow");
-    const tagName = node.nodeName.toUpperCase();
+    const tagName = (node.localName || node.nodeName.split(":").at(-1)!).toUpperCase();
     if (node.contentDocument || /^(IFRAME|FRAME|EMBED|OBJECT|FENCEDFRAME|PORTAL)$/.test(tagName)) {
       blockers.add("embedded-document");
     }
@@ -71,6 +75,76 @@ function inspectDom(root: DocumentNode, blockers: Set<Blocker>): void {
     for (const shadow of node.shadowRoots ?? []) pending.push(shadow);
     if (node.contentDocument) pending.push(node.contentDocument);
   }
+}
+
+// Serialized into an isolated Chromium world. Only booleans leave that world.
+function readPageState() {
+  let editor = false;
+  let changed = false;
+  let playing = false;
+  let formUnreadable = false;
+  let mediaUnreadable = false;
+  let inertDocument: Document | undefined;
+  const roots: (Document | ShadowRoot)[] = [document];
+  for (const root of roots) {
+    const defaultRadios = new Map<Document | ShadowRoot | HTMLFormElement, Map<string, HTMLInputElement>>();
+    const elements = Array.from(root.querySelectorAll("*"));
+    for (const element of elements) {
+      if (element.shadowRoot) roots.push(element.shadowRoot);
+      if (element instanceof HTMLInputElement && element.type === "radio" && element.defaultChecked && element.name) {
+        const owner = element.form ?? root;
+        const defaults = defaultRadios.get(owner) ?? new Map<string, HTMLInputElement>();
+        defaultRadios.set(owner, defaults);
+        defaults.set(element.name, element);
+      }
+    }
+    for (const element of elements) {
+      if (element instanceof HTMLElement && element.isContentEditable) editor = true;
+      try {
+        if (element instanceof HTMLMediaElement) playing ||= !element.paused && !element.ended;
+      } catch {
+        mediaUnreadable = true;
+      }
+      try {
+        if (element instanceof HTMLInputElement) {
+          if (element.type === "file") {
+            if (!element.files) formUnreadable = true;
+            else changed ||= element.files.length > 0;
+          } else if (element.type === "checkbox") {
+            changed ||= element.checked !== element.defaultChecked;
+          } else if (element.type === "radio") {
+            const expected = element.name
+              ? defaultRadios.get(element.form ?? root)?.get(element.name) === element
+              : element.defaultChecked;
+            changed ||= element.checked !== expected;
+          } else if (element.validity.badInput) {
+            changed = true;
+          } else if (element.value !== element.defaultValue) {
+            // Chromium sanitizes defaults for types such as date, color, range and number.
+            // Derive that default in a detached document with no page custom elements.
+            inertDocument ??= document.implementation.createHTMLDocument();
+            const pristine = inertDocument.createElement("input");
+            for (const name of ["type", "min", "max", "step", "multiple", "value"]) {
+              const value = element.getAttribute(name);
+              if (value !== null) pristine.setAttribute(name, value);
+            }
+            changed ||= element.value !== pristine.value;
+          }
+        } else if (element instanceof HTMLTextAreaElement) {
+          changed ||= element.value !== element.defaultValue.replace(/\r\n?/g, "\n");
+        } else if (element instanceof HTMLSelectElement) {
+          const options = Array.from(element.options);
+          const selected = options.findLast((option) => option.defaultSelected) ??
+            (element.size <= 1 ? options.find((option) => !option.disabled && !option.closest("optgroup[disabled]")) : undefined);
+          changed ||= options.some((option) => option.selected !==
+            (element.multiple ? option.defaultSelected : option === selected));
+        }
+      } catch {
+        formUnreadable = true;
+      }
+    }
+  }
+  return { editor: editor || document.designMode.toLowerCase() === "on", changed, playing, formUnreadable, mediaUnreadable };
 }
 
 async function mainFrame(conn: PageConnection): Promise<Frame> {
@@ -153,18 +227,33 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
       if (before.mimeType === "application/pdf") blockers.add("embedded-document");
       else inspectDom(root, blockers);
 
-      // Use native DOM bindings in an isolated world so a page-replaced
-      // document getter cannot run code as a result of this inspection.
+    } catch {
+      unknown.push({ field: "dom", reason: "Chromium did not complete the DOM inspection." });
+    }
+
+    try {
+      // Native bindings in an isolated world keep this expression independent of page code.
       const { executionContextId } = await conn.send<{ executionContextId: number }>(
         "Page.createIsolatedWorld", { frameId: before.id, worldName: "cdp-toolkit-close-inspection" },
       );
-      const mode = await conn.send<{ result?: { value?: string }; exceptionDetails?: unknown }>("Runtime.evaluate", {
-        expression: "document.designMode", contextId: executionContextId, returnByValue: true, throwOnSideEffect: true,
+      const { result, exceptionDetails } = await conn.send<{
+        result?: { value?: ReturnType<typeof readPageState> }; exceptionDetails?: unknown;
+      }>("Runtime.evaluate", {
+        expression: `(${readPageState.toString()})()`, contextId: executionContextId, returnByValue: true,
       });
-      if (mode.exceptionDetails || typeof mode.result?.value !== "string") throw new Error("designMode unavailable");
-      if (mode.result.value.toLowerCase() === "on") blockers.add("editor");
+      const state = result?.value;
+      if (exceptionDetails || !state || [
+        state.editor, state.changed, state.playing, state.formUnreadable, state.mediaUnreadable,
+      ].some((value) => typeof value !== "boolean")) throw new Error("page state unavailable");
+      if (state.editor) blockers.add("editor");
+      if (state.changed) blockers.add("changed-form-control");
+      if (state.playing) blockers.add("playing-media");
+      if (state.formUnreadable) unknown.push({ field: "formState", reason: "Chromium could not read a form control." });
+      if (state.mediaUnreadable) unknown.push({ field: "media", reason: "Chromium could not read a media element." });
     } catch {
-      unknown.push({ field: "dom", reason: "Chromium did not complete the DOM or editor inspection." });
+      if (!unknown.some(({ field }) => field === "dom")) unknown.push({ field: "dom", reason: "Chromium could not verify editor state." });
+      unknown.push({ field: "formState", reason: "Chromium did not complete the form inspection." });
+      unknown.push({ field: "media", reason: "Chromium did not complete the media inspection." });
     }
 
     try {
@@ -189,7 +278,7 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
         before.url !== after.url || before.urlFragment !== after.urlFragment) {
       return incomplete(targetId, "The main document navigated during inspection.");
     }
-    return { targetId, documentId: before.loaderId, active: active ?? "unknown", blockers: [...blockers].sort(), unknown };
+    return { targetId, documentId: before.loaderId, active: active ?? "unknown", blockers: [...blockers].sort(), unknown, notObserved: NOT_OBSERVED };
   };
 
   try {
@@ -199,6 +288,7 @@ export async function inspectPageCloseState(args: { target: string; lease?: stri
     return await Promise.race([inspect(), deadline]);
   } catch (error) {
     if (error instanceof LeaseConflictError) throw error;
+    if (error instanceof TargetSelectionError) return incomplete(targetId, error.message);
     return incomplete(targetId, targetId
       ? "Chromium did not return a verifiable main document."
       : "The page target could not be resolved or its debugger connection could not be opened.");

@@ -46,11 +46,27 @@ const fixtures: Record<string, { html: string; blockers: string[] }> = {
   detached: { html: '<script>addEventListener("beforeunload", e => e.preventDefault()); document.currentScript.remove()</script>', blockers: ["unload-listener"] },
 };
 
+const limits = ["script-history", "workers", "timers", "transfers", "downloads", "isolated-world-unload-listeners"];
+
 const fixture = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   fetch: (req) => {
     const name = new URL(req.url).pathname.slice(1);
+    if (name === "xhtml") return new Response(
+      '<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head><h:title>Fixture</h:title></h:head><h:body><h:script>void 0</h:script></h:body></h:html>',
+      { headers: { "content-type": "application/xhtml+xml" } },
+    );
+    if (name === "controls") return new Response(`<!doctype html>
+      <input id=text value=original><input id=check type=checkbox><input id=file type=file>
+      <input type=radio name=g checked><input type=radio name=g checked>
+      <input type=color><input type=range><input type=date value=invalid><input type=number value=invalid>
+      <textarea id=textarea>original</textarea>
+      <select id=select><option disabled>Unavailable</option><option>Default</option><option>Alternate</option></select>
+      <div id=host><template shadowrootmode=open><input id=shadow value=original></template></div>
+      <canvas id=canvas width=8 height=8></canvas><video id=media muted playsinline></video>`,
+      { headers: { "content-type": "text/html" } },
+    );
     if (name === "pdf") return new Response(interactivePdf(), { headers: { "content-type": "application/pdf" } });
     return new Response(`<!doctype html><title>Fixture</title>${fixtures[name]?.html ?? ""}`, {
       headers: { "content-type": "text/html" },
@@ -66,7 +82,7 @@ const INSPECT = "inspect_page_close_state";
 
 type Inspection = {
   targetId: string | null; documentId: string | null; active: boolean | "unknown";
-  blockers: string[]; unknown: Array<{ field: string; reason: string }>;
+  blockers: string[]; unknown: Array<{ field: string; reason: string }>; notObserved: string[];
 };
 type Tab = { targetId: string; lease?: string };
 
@@ -131,6 +147,46 @@ try {
     }
   }
 
+  const controls = await open("controls");
+  assert.deepEqual((await inspect(controls)).blockers, []);
+  for (const [kind, dirty, restore] of [
+    ["text", "text.value = 'private draft'", "text.value = text.defaultValue"],
+    ["checkbox", "check.checked = true", "check.checked = check.defaultChecked"],
+    ["select", "select.selectedIndex = 2", "select.selectedIndex = 1"],
+    ["textarea", "textarea.value = 'private draft'", "textarea.value = textarea.defaultValue"],
+    ["open shadow text", "host.shadowRoot.querySelector('input').value = 'private draft'", "host.shadowRoot.querySelector('input').value = 'original'"],
+    ["file", "const files = new DataTransfer(); files.items.add(new File(['contents'], 'private.txt')); file.files = files.files", "file.value = ''"],
+  ]) {
+    await evaluate(controls, `(() => { ${dirty}; return true; })()`);
+    const state = await inspect(controls);
+    assert.deepEqual(state.blockers, ["changed-form-control"], kind + JSON.stringify(state));
+    assert.deepEqual(state.unknown, []);
+    assert.doesNotMatch(JSON.stringify(state), /private|contents|original/);
+    await evaluate(controls, `(() => { ${restore}; return true; })()`);
+    assert.deepEqual((await inspect(controls)).blockers, [], kind);
+    pass(`${kind} change is observed without revealing its contents and resets to clean`);
+  }
+
+  await evaluate(controls, `(async () => {
+    canvas.getContext('2d').fillRect(0, 0, 8, 8);
+    media.srcObject = canvas.captureStream(10);
+    await media.play();
+    return true;
+  })()`);
+  assert.equal(await evaluate(controls, "media.paused"), false);
+  assert.deepEqual((await inspect(controls)).blockers, ["playing-media"]);
+  await evaluate(controls, "media.pause(); true");
+  assert.deepEqual((await inspect(controls)).blockers, []);
+  pass("playing video is observed and paused video clears the observation");
+
+  const xhtml = await open("xhtml");
+  assert.deepEqual((await inspect(xhtml)).blockers, ["scripted-page"]);
+  pass("a namespace-qualified XHTML script is observed");
+
+  assert.deepEqual(noHelper.notObserved, limits);
+  assert.deepEqual((await inspect(article)).notObserved, limits);
+  pass("inherent observation limits appear with both complete and incomplete inspection");
+
   const first = await inspect(article);
   await call("navigate_page", { target: article.targetId, reload: true });
   const fresh = JSON.parse(execFileSync(process.execPath, [cli, INSPECT, "--target", article.targetId], { env, encoding: "utf8", timeout: 4000 })) as Inspection;
@@ -175,8 +231,15 @@ try {
   const missing = await inspect({ targetId: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" });
   assert.equal(missing.documentId, null);
   assert.equal(missing.active, "unknown");
-  assert.equal(missing.unknown.length, 4);
-  pass("missing target reports explicit unknowns");
+  assert.equal(missing.unknown.length, 6);
+  assert.ok(missing.unknown.every(({ reason }) => reason.includes("no target with id")));
+  assert.deepEqual(missing.notObserved, limits);
+  const badIndex = await inspect({ targetId: "index:9999999" });
+  assert.ok(badIndex.unknown.every(({ reason }) => reason.includes("no page target at index 9999999")));
+  const badUrl = await inspect({ targetId: "url:https://example.invalid/unmatched" });
+  assert.ok(badUrl.unknown.every(({ reason }) => reason === "No page URL matches the supplied selector."));
+  assert.doesNotMatch(JSON.stringify(badUrl), /example\.invalid/);
+  pass("missing target and unmatched selectors report the actual reason without returning a URL");
 
   const deniedId = "B0000000000000000000000000000000";
   let stallListing = false;
@@ -198,7 +261,7 @@ try {
     });
     const result = JSON.parse(stdout) as Inspection;
     assert.equal(result.documentId, null);
-    assert.equal(result.unknown.length, 4);
+    assert.equal(result.unknown.length, 6);
     assert.ok(result.unknown.every(({ reason }) => reason.includes("debugger connection")));
     pass("debugger attach refusal reports explicit unknowns");
 
@@ -207,7 +270,7 @@ try {
       env: { ...env, CDP_BASE: `http://127.0.0.1:${debuggerDenied.port}` }, encoding: "utf8", timeout: 4000,
     });
     const expired = JSON.parse(stalled.stdout) as Inspection;
-    assert.equal(expired.unknown.length, 4);
+    assert.equal(expired.unknown.length, 6);
     assert.ok(expired.unknown.every(({ reason }) => reason.includes("deadline")));
     pass("CLI returns by the inspection deadline while target discovery is stalled");
   } finally {
@@ -224,7 +287,7 @@ try {
       const start = Date.now();
       const result = await inspect(page);
       assert.equal(result.documentId, null);
-      assert.equal(result.unknown.length, 4);
+      assert.equal(result.unknown.length, 6);
       assert.ok(Date.now() - start < 3_500);
     } finally {
       await conn.send("Page.handleJavaScriptDialog", { accept: false });

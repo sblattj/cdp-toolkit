@@ -334,6 +334,8 @@ export async function browserWsUrl(): Promise<string> {
   return (await detectEndpoint()).browserWsUrl;
 }
 
+export class TargetSelectionError extends CdpError {}
+
 /** Resolve a TargetSelector to a concrete page target. See types.ts for grammar.
  *  opts.lease is for library callers; the MCP/CLI path supplies the token through
  *  the ambient lease scope instead (see leases.ts). */
@@ -341,9 +343,26 @@ export async function resolveTarget(selector: TargetSelector, opts: {
   lease?: string; pageOnly?: boolean; signal?: AbortSignal;
 } = {}): Promise<Target> {
   const targets = await listTargets(opts.signal);
-  const hit = await pickTarget(targets, selector);
+  const hit = await pickTarget(targets, selector).catch((error: unknown) => {
+    if (!opts.pageOnly || !(error instanceof CdpError)) throw error;
+    // Explain the selector failure without including URL or label contents.
+    const value = selector ?? "";
+    if (value.startsWith("url:")) throw new TargetSelectionError("No page URL matches the supplied selector.");
+    if (value.startsWith("title:")) throw new TargetSelectionError("No page title matches the supplied selector.");
+    if (value.startsWith("label:")) {
+      const reason = error.message.startsWith("label ")
+        ? "The label matches multiple live targets. Resolve by target ID."
+        : "No live target has the supplied label.";
+      throw new TargetSelectionError(reason);
+    }
+    if (isWorkerSelector(value) || isFrameSelector(value)) {
+      throw new TargetSelectionError("The selector identifies a worker or frame rather than a page.");
+    }
+    if (error.message.startsWith("no target with id")) throw new TargetSelectionError("no target with id supplied by the selector");
+    throw new TargetSelectionError(error.message);
+  });
   opts.signal?.throwIfAborted();
-  if (opts.pageOnly && hit.type !== "page") throw new CdpError("target is not a page");
+  if (opts.pageOnly && hit.type !== "page") throw new TargetSelectionError("target is not a page");
   // WORKER TARGETS BYPASS THE LEASE GATE ENTIRELY, and that is a decision, not
   // an omission. A lease answers "who is driving this TAB", and every
   // consequence of holding one is a tab consequence: reap CLOSES an abandoned

@@ -408,6 +408,12 @@ export function buildServer(): Server {
       if (META_TOOLS.has(inner.name)) {
         return { content: [{ type: "text" as const, text: `call_tool: '${inner.name}' is a meta-tool; call it directly` }], isError: true };
       }
+      if (inner.name === "close_page") {
+        const unexpected = Object.keys(inner).filter((key) => key !== "name" && key !== "arguments");
+        if (unexpected.length) {
+          return { content: [{ type: "text" as const, text: `call_tool unknown argument(s): ${unexpected.join(", ")}. Use arguments.respectBeforeUnload for close_page.` }], isError: true };
+        }
+      }
       const innerArgs = inner.arguments ?? {};
       if (typeof innerArgs !== "object" || Array.isArray(innerArgs)) {
         return { content: [{ type: "text" as const, text: "call_tool: `arguments` must be an object" }], isError: true };

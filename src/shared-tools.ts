@@ -512,14 +512,28 @@ export async function newPage(
 
 export const GUARDED_CLOSE_FIREFOX_MESSAGE = "close_page respectBeforeUnload is not supported on Firefox (WebDriver BiDi)";
 
+export function assertClosePageArgs(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new SharedToolError("close_page expects an object with target and optional respectBeforeUnload and lease");
+  }
+  const args = value as { target?: unknown; respectBeforeUnload?: unknown };
+  const unexpected = Object.keys(args).filter((key) => !["target", "respectBeforeUnload", "lease"].includes(key));
+  if (unexpected.length) {
+    throw new SharedToolError(`close_page unknown argument(s): ${unexpected.join(", ")}. Use target and optional respectBeforeUnload and lease.`);
+  }
+  if (typeof args.target !== "string" || !args.target.trim()) {
+    throw new SharedToolError("close_page requires an explicit target; refusing to guess which page to close");
+  }
+  if (args.respectBeforeUnload !== undefined && typeof args.respectBeforeUnload !== "boolean") {
+    throw new SharedToolError("close_page respectBeforeUnload must be a boolean");
+  }
+}
+
 export async function closePage(
   driver: BrowserDriver,
   args: { target?: TargetSelector; respectBeforeUnload?: boolean },
 ): Promise<{ closed: string; success: boolean; leaseReleased?: boolean; status?: GuardedCloseStatus; reason?: string }> {
-  if (args.target === undefined || args.target === "") throw new SharedToolError("close_page requires an explicit target; refusing to guess which page to close");
-  if (args.respectBeforeUnload !== undefined && typeof args.respectBeforeUnload !== "boolean") {
-    throw new SharedToolError("close_page respectBeforeUnload must be a boolean");
-  }
+  assertClosePageArgs(args);
   const guardedClose = args.respectBeforeUnload ? driver.closePageRespectingBeforeUnload?.bind(driver) : undefined;
   if (args.respectBeforeUnload && !guardedClose) {
     throw new SharedToolError(GUARDED_CLOSE_FIREFOX_MESSAGE);

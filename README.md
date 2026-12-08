@@ -535,26 +535,28 @@ Everything else, including `mock_request`/`list_mocks`/`clear_mocks` (Firefox's 
 
 ### Guarded close
 
-On Chromium, pass `respectBeforeUnload: true` to `close_page` (CLI: `cdp close_page --target <targetId> --respectBeforeUnload`). The tool checks that the tab can respond, sends `Page.close`, and reports success only after observing the exact target disappear. Firefox rejects the option.
+On Chromium, pass `respectBeforeUnload: true` to `close_page`. On the CLI, use `cdp close_page --target <targetId> --respectBeforeUnload` or `--respectBeforeUnload=true`. The tool checks that the tab can respond, sends `Page.close`, and reports success only after observing the exact target disappear. Firefox rejects the option. All entry points reject unknown arguments.
 
 A guarded close can return `success: false` with a `status` and `reason`:
 
-- `canceled`: the tool declined the beforeunload prompt, like choosing Stay.
-- `dialog`: a dialog needs attention. The tool leaves unrelated dialogs unanswered.
+- `canceled` means Chromium reported that the beforeunload prompt was declined, like choosing Stay.
+- `dialog` means a dialog was observed open while its target still existed. The tool leaves unrelated dialogs unanswered and waits for an answer or destruction up to its deadline.
 - `not-requested`: the close was never sent. A hung renderer or an already-open dialog can prevent the readiness check from answering.
 - `unconfirmed`: the tool could not confirm an issued close. Chromium may still finish it after the tool returns. Check `list_pages` before assuming the target still exists.
 
-The tool releases the lease on confirmed success. On an unconfirmed close it leaves the lease for normal stale-target handling. Chromium shows beforeunload prompts only after trusted interaction with the page, so guarded close cannot tell whether there is unsaved input.
+The tool releases the lease on confirmed success. After dispatch, each unsuccessful result describes what the tool verified by the deadline. Chromium can finish a pending close after the tool detaches, including after someone answers a dialog. A declined beforeunload explicitly cancels that prompt’s close. A slow handler can run past the deadline and then prevent the close, leaving the tab open and potentially unresponsive while Chromium handles it. The lease stays with a surviving target and follows normal stale-target handling if the target later disappears. Chromium requires trusted interaction before showing a beforeunload prompt, so callers need their own evidence about unsaved input.
 
 ### Inspect a page before closing
 
 Run `cdp inspect_page_close_state --target <targetId>` on Chromium. The tool uses the ordinary page lease gate and returns the resolved `targetId` and main document's opaque `documentId` (Chromium loader ID). A reload changes the document ID. `active` is the browser's tab-strip state, so a minimized window's tab can be active while the document is hidden.
 
-The `blockers` array reports observed `author-closed-shadow`, `embedded-document` (including a PDF), `editor`, `unload-listener` (Window `beforeunload` or `unload`), and `scripted-page` (executable script elements or inline event handlers present in the DOM). Native form-control shadow roots are excluded. `unknown` contains a field and reason for each observation that could not be completed. If the main document changes during the read, the result has no document ID and its findings are unknown.
+The `blockers` array can report `author-closed-shadow`, `embedded-document` (including a PDF), `editor`, `unload-listener` (Window `beforeunload` or `unload`), `scripted-page` (executable script elements or inline event handlers present in the DOM), `changed-form-control` and `playing-media`. The read checks the main document and its open shadow roots for changes from form defaults, selected files, invalid input the browser is holding, and media playback. It skips native form-control shadow roots.
 
-The read detaches when done, returns no page text, input values, URLs, or listener source, and sends no close request. Some browser debugging transports may show a banner or consent prompt. Activation is available through the live worker of the optional tab-groups helper. Inspection leaves the extension profile alone and returns `active:"unknown"` when the worker is absent or idle.
+`unknown` gives a field and a reason for observations the tool attempted but could not complete. If the main document changes during inspection, the tool returns unknown checks and a null document ID. `notObserved` lists inherent limits on every result: script history, workers, timers, transfers, downloads, and isolated-world unload listeners. For example, the tool can detect a registered Window unload listener after the script that set it is removed, but it cannot detect a draft that the removed script is holding in memory.
 
-The result is evidence about the observed document at inspection time. It does not measure unsaved input, execution history, or changes between inspecting and closing.
+The read detaches when done and returns blocker kinds without page text, field contents, page URLs, or listener source. Some browser debugging transports may show a banner or consent prompt. Activation comes from the optional tab-groups helper's live worker. If the worker is absent or idle, the tool leaves the extension profile alone and returns `active:"unknown"`.
+
+The caller decides whether to close. Empty `blockers` and `unknown` arrays mean the requested observations completed without a finding at that moment. State can change between calls, and a subsequent close is a separate operation.
 
 ## The tools (29 parity + 24 superset = 53)
 

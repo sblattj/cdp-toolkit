@@ -15,7 +15,8 @@ export async function closeRespectingBeforeUnload(targetId: string): Promise<Gua
   if (!conn) return refused("not-requested", "The browser debugger connection could not be opened. No close was requested.");
   let closeRequested = false;
   let targetGone = false;
-  let dialogOpen = false;
+  let dialog: { type: unknown } | undefined;
+  let dispatchError: string | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const result = Promise.withResolvers<GuardedCloseResult>();
   try {
@@ -27,22 +28,21 @@ export async function closeRespectingBeforeUnload(targetId: string): Promise<Gua
     await conn.send("Target.setDiscoverTargets", { discover: true });
     const { sessionId } = await conn.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
 
-    conn.on("Page.javascriptDialogClosed", (_, sourceSession) => {
-      if (sourceSession === sessionId) dialogOpen = false;
+    conn.on("Page.javascriptDialogClosed", (event, sourceSession) => {
+      if (sourceSession !== sessionId) return;
+      const closedDialog = dialog;
+      dialog = undefined;
+      if (closeRequested && closedDialog?.type === "beforeunload" && event.result === false && !targetGone) {
+        result.resolve(refused("canceled", "The beforeunload dialog was declined and the close was canceled."));
+      }
     });
     conn.on("Page.javascriptDialogOpening", (event, sourceSession) => {
       if (sourceSession !== sessionId) return;
-      dialogOpen = true;
-      if (!closeRequested) return;
-      if (event.type !== "beforeunload") {
-        result.resolve(refused("dialog", "A JavaScript dialog needs attention; the tool left it unanswered."));
-        return;
-      }
-      // Declining beforeunload means Stay. Other dialog types are left alone.
-      void conn.send("Page.handleJavaScriptDialog", { accept: false }, { sessionId }).then(
-        () => result.resolve(refused("canceled", "The beforeunload dialog was dismissed and the close was canceled.")),
-        () => result.resolve(refused("dialog", "The beforeunload dialog could not be dismissed and may need attention.")),
-      );
+      dialog = { type: event.type };
+      if (!closeRequested || event.type !== "beforeunload") return;
+      // Only decline beforeunload. A competing session may answer first; the
+      // dialog-closed event or exact target destruction then gives the outcome.
+      void conn.send("Page.handleJavaScriptDialog", { accept: false }, { sessionId }).catch(() => {});
     });
 
     // Page.enable reaches the renderer. An already-open dialog may block the
@@ -55,16 +55,29 @@ export async function closeRespectingBeforeUnload(targetId: string): Promise<Gua
       return refused("not-requested", `The page could not be prepared for closing. It may be unresponsive or have an open dialog. No close was requested. ${(error as Error).message}`);
     }
     if (targetGone) return refused("not-requested", "The target disappeared before close was requested.");
-    if (dialogOpen) return refused("dialog", "A JavaScript dialog is already open and needs attention. No close was requested.");
+    if (dialog) return refused("dialog", "A JavaScript dialog is already open and needs attention. No close was requested.");
 
     closeRequested = true;
-    deadline = setTimeout(() => {
-      result.resolve(refused("unconfirmed", "The tab could not be confirmed closed before the deadline. Chromium may still finish the close."));
+    deadline = setTimeout(async () => {
+      const waitingDialog = dialog;
+      if (waitingDialog) {
+        // Check on the browser socket. It still responds while a dialog blocks
+        // the renderer. A closed or replaced dialog invalidates this observation.
+        const info = await conn.send<{ targetInfo: { targetId: string } }>(
+          "Target.getTargetInfo", { targetId }, { timeoutMs: SETUP_TIMEOUT_MS },
+        ).catch(() => undefined);
+        if (!targetGone && dialog === waitingDialog && info?.targetInfo?.targetId === targetId) {
+          result.resolve(refused("dialog", "A JavaScript dialog is still open and needs attention. Chromium may continue the close when it is answered."));
+          return;
+        }
+      }
+      const detail = dispatchError ? ` Chromium reported: ${dispatchError}.` : "";
+      result.resolve(refused("unconfirmed", `The tab could not be confirmed closed before the deadline. Chromium may still finish the close.${detail}`));
     }, CLOSE_TIMEOUT_MS);
-    // Page.close acknowledges the request, not destruction. Only the exact
-    // target's Target.targetDestroyed event confirms success.
+    // Page.close acknowledges the request, not destruction. Wait for the exact
+    // target even if the session reports an error after dispatch.
     void conn.send("Page.close", {}, { sessionId, timeoutMs: CLOSE_TIMEOUT_MS }).catch((error: Error) => {
-      result.resolve(refused("unconfirmed", `Could not confirm the close request: ${error.message}. Chromium may still finish the close.`));
+      dispatchError = error.message;
     });
     return await result.promise;
   } catch (error) {
@@ -78,4 +91,4 @@ export async function closeRespectingBeforeUnload(targetId: string): Promise<Gua
 
 /* CDP: Target.setDiscoverTargets/targetDestroyed/attachToTarget;
  * Page.enable/close/javascriptDialogOpening/javascriptDialogClosed/handleJavaScriptDialog;
- * Runtime.evaluate. */
+ * Target.getTargetInfo; Runtime.evaluate. */

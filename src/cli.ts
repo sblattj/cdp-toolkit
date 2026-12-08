@@ -144,6 +144,7 @@ export function parseArgv(argv: string[]): ParsedArgs {
   let jsonObj: Record<string, unknown> | undefined;
   // Raw values are kept until the tool name is known (it may follow the flags),
   // so coercion can consult that tool's schema.
+  const extraPositionals: string[] = [];
   const flagPairs: Array<[string, string | true]> = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -167,12 +168,13 @@ export function parseArgv(argv: string[]): ParsedArgs {
       continue;
     }
     if (token.startsWith("--")) {
-      const key = token.slice(2);
+      const equal = token.indexOf("=");
+      const key = equal < 0 ? token.slice(2) : token.slice(2, equal);
       const next = argv[i + 1];
-      // A value follows unless we're at the end or the next token is another flag.
-      const hasValue = next !== undefined && !next.startsWith("--");
-      const rawValue = hasValue ? next! : "true";
-      if (hasValue) i++;
+      const separateValue = equal < 0 && next !== undefined && !next.startsWith("--");
+      const hasValue = equal >= 0 || separateValue;
+      const rawValue = equal >= 0 ? token.slice(equal + 1) : separateValue ? next : "true";
+      if (separateValue) i++;
 
       if (key === "json") {
         const parsed = JSON.parse(rawValue) as unknown;
@@ -189,14 +191,18 @@ export function parseArgv(argv: string[]): ParsedArgs {
       flagPairs.push([key, hasValue ? rawValue : true]);
       continue;
     }
-    // First non-flag positional is the tool name; ignore any extras.
     if (out.tool === undefined) out.tool = token;
+    else extraPositionals.push(token);
   }
 
+  if (out.tool === "close_page" && extraPositionals.length) {
+    throw new Error(`close_page unexpected positional argument(s): ${extraPositionals.join(", ")}. Use --target and optional --respectBeforeUnload.`);
+  }
   // --json first, then explicit flags win.
-  if (jsonObj) Object.assign(out.args, jsonObj);
+  if (jsonObj) out.args = { ...jsonObj };
   for (const [k, v] of flagPairs) {
-    out.args[k] = v === true || k === "target" ? v : coerceForTool(out.tool, k, v);
+    const value = v === true || k === "target" ? v : coerceForTool(out.tool, k, v);
+    Object.defineProperty(out.args, k, { value, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
