@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- **`navigate_page` and `wait_for` now say when a page waits to be visible, and make it draw.** A sign-in page that shows its header and footer at once but fills its sign-in box only while the tab is visible loaded blank in a background tab, and `navigate_page` returned plain success while `wait_for` ran out with no reason. On Chromium, after every load `navigate_page` now checks the page once; a hidden page with an empty sign-in container (an element whose id or class says sign-in or login, rendered with nothing in it) or a body with no text is made to draw by focus emulation (no tab or window raised), and the result carries `hiddenForm {drawn, via, elapsedMs, hint}`. `wait_for` checks the same way before it polls, and its timeout error carries the hint when the page never drew. Every hint names `CDP_HIDDEN_FORM_RAISE=1`, which lets a page that still draws nothing have its tab raised for a moment, the form waited for, and the previously visible tab put back; without it no tab is raised. `take_snapshot`, `fill`, `fill_form`, `type_text` and `click` now count an empty sign-in container too, so a sign-in page with a header button and text is no longer skipped. The `select_page` and `new_page` descriptions name visibility-gated pages as a reason to show a tab. Live proof: `bun run visibility-gated:smoke` on a throwaway headless browser (a mock sign-in page, the opt-in raise with the previous tab put back, and controls for content pages and pages with no form).
+
 ## [3.15.1] - 2026-12-10
 
 ### Fixed

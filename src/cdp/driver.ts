@@ -976,7 +976,7 @@ class CdpPageDriver implements PageDriver {
    * page so it draws, and only when allowed raise an ordinary tab for a moment and put the
    * previously visible tab back. Every command is bounded, so a wedged page costs seconds.
    */
-  async drawHiddenForm(): Promise<HiddenFormReport | undefined> {
+  async drawHiddenForm(opts?: { strict?: boolean }): Promise<HiddenFormReport | undefined> {
     if (!hiddenFormEnabled()) return undefined;
     const isHiddenTarget = this.target.hidden === true || this.target.type === "other";
     const raiseOk = !isHiddenTarget && hiddenFormRaiseAllowed() && !focusDenied();
@@ -996,6 +996,7 @@ class CdpPageDriver implements PageDriver {
       },
       ...(raiseOk ? { raise: () => raiseBriefly(targetId) } : {}),
       ...(raiseSkipped ? { raiseSkipped } : {}),
+      ...(opts?.strict ? { strict: true } : {}),
     });
   }
   async evaluate(expression: string, opts?: { args?: readonly unknown[]; awaitPromise?: boolean }): Promise<unknown> {

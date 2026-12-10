@@ -966,8 +966,9 @@ export interface PageDriver {
   /** A hidden tab whose page has drawn no form control (a visibility-gated sign-in page): make it
    *  draw (focus emulation, then an opt-in brief raise) and report. undefined when the page is
    *  visible or already has controls. Chrome only (./cdp/hiddenForm.ts); optional, so a driver
-   *  without it just gets no wake and no hint. */
-  drawHiddenForm?(): Promise<HiddenFormReport | undefined>;
+   *  without it just gets no wake and no hint. `strict`: navigate_page and wait_for, which check
+   *  every page (see isVisibilityGated). */
+  drawHiddenForm?(opts?: { strict?: boolean }): Promise<HiddenFormReport | undefined>;
 
   /* rendering */
   /** Returns raw image bytes. Artifact naming and writing stay in the tool. Under

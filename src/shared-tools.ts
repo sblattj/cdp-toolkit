@@ -34,7 +34,7 @@
  * behavior outranks the abstraction, these 7 stay two implementations; see the migration report.
  */
 import { focusDenied } from "./focusPolicy.ts";
-import { FORM_CONTROL_ROLES, type HiddenFormReport } from "./cdp/hiddenForm.ts";
+import { TEXT_ENTRY_ROLES, type HiddenFormReport } from "./cdp/hiddenForm.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
@@ -665,6 +665,9 @@ export interface LegacyNavigateResult {
   /** Present when the reload brought back a tab the browser had discarded (issue #25). */
   woke?: "discarded";
   waitedFor: "load" | "domcontentloaded" | "frameStoppedLoading" | "navigate-only";
+  /** Chrome: the page landed in a hidden tab and is a sign-in page still waiting to draw
+   *  (./cdp/hiddenForm.ts). Absent on a visible page or one that already has its form. */
+  hiddenForm?: HiddenFormReport;
 }
 
 /** What a navigate_page call is actually asking for. Exactly one of the three. */
@@ -716,6 +719,9 @@ export async function navigatePage(
   const mode = resolveNavigateMode(args);
   return withPage(driver, args.target, async (page) => {
     const r = await page.navigate(mode.mode === "history" ? { ...args, history: mode.history } : args);
+    // A sign-in page that draws only while visible lands blank in a background tab: make it draw
+    // (focus emulation; a brief raise only under CDP_HIDDEN_FORM_RAISE=1) and say so in the result.
+    const hiddenForm = page.drawHiddenForm ? await page.drawHiddenForm({ strict: true }).catch(() => undefined) : undefined;
     return {
       url: r.url,
       frameId: r.contextId,
@@ -723,15 +729,41 @@ export async function navigatePage(
       ...(r.traversed ? { traversed: r.traversed } : {}),
       ...(r.woke ? { woke: r.woke } : {}),
       waitedFor: toLegacyWaitedFor(r.waitedFor),
+      ...(hiddenForm ? { hiddenForm } : {}),
     };
   });
 }
 
-export async function waitForText(driver: BrowserDriver, args: { target?: TargetSelector; text: string; timeoutMs?: number; pollMs?: number }): Promise<{ found: true; waitedMs: number }> {
+/**
+ * wait_for. A hidden sign-in page that draws only while visible (./cdp/hiddenForm.ts) would make
+ * this wait run out with nothing saying why, so the page is checked first (one probe; nothing more
+ * on a visible page or one with its form) and again on a timeout if the first check found nothing,
+ * since the sign-in container may have appeared meanwhile. A draw on that second check gets one
+ * more short wait. The result then carries `hiddenForm`; a timeout that stays blank has its hint
+ * appended to the error, keeping the error's type and code.
+ */
+export async function waitForText(driver: BrowserDriver, args: { target?: TargetSelector; text: string; timeoutMs?: number; pollMs?: number }): Promise<{ found: true; waitedMs: number; hiddenForm?: HiddenFormReport }> {
   if (typeof args.text !== "string" || args.text.length === 0) throw new SharedToolError("wait_for: 'text' is required");
   return withPage(driver, args.target, async (page) => {
-    const r = await page.waitForText(args.text, args.timeoutMs ?? 15_000, args.pollMs ?? 250);
-    return { found: true, waitedMs: r.elapsedMs };
+    const timeoutMs = args.timeoutMs ?? 15_000;
+    const pollMs = args.pollMs ?? 250;
+    let hiddenForm = page.drawHiddenForm ? await page.drawHiddenForm({ strict: true }).catch(() => undefined) : undefined;
+    try {
+      const r = await page.waitForText(args.text, timeoutMs, pollMs);
+      return { found: true, waitedMs: r.elapsedMs, ...(hiddenForm ? { hiddenForm } : {}) };
+    } catch (e) {
+      if (!page.drawHiddenForm) throw e;
+      if (!hiddenForm) {
+        // The wait already failed, so the lenient gate: a short blank page is worth a hint now.
+        hiddenForm = await page.drawHiddenForm().catch(() => undefined);
+        if (hiddenForm?.drawn) {
+          const r = await page.waitForText(args.text, Math.min(timeoutMs, 5_000), pollMs);
+          return { found: true, waitedMs: timeoutMs + r.elapsedMs, hiddenForm };
+        }
+      }
+      if (hiddenForm && !hiddenForm.drawn && e instanceof Error) e.message = `${e.message}\n${hiddenForm.hint}`;
+      throw e;
+    }
   });
 }
 /** Contract-mandated alias, matching tools/navigation.ts's exported `waitFor`. */
@@ -1118,8 +1150,9 @@ export async function takeSnapshot(
   return withPage(driver, args.target, async (page) => {
     const ctx = await applyContext(page, "take_snapshot", args);
     let nodes = await page.snapshot({ interactiveOnly: args.interactiveOnly ?? false });
-    // A hidden tab with no form control may be a sign-in page that draws only while visible.
-    const hiddenForm = page.drawHiddenForm && !nodes.some((n) => FORM_CONTROL_ROLES.has(n.role))
+    // A hidden tab with no text field may be a sign-in page that draws only while visible (its
+    // header may already show a button or two, so any other control does not rule it out).
+    const hiddenForm = page.drawHiddenForm && !nodes.some((n) => TEXT_ENTRY_ROLES.has(n.role))
       ? await page.drawHiddenForm().catch(() => undefined)
       : undefined;
     if (hiddenForm?.drawn) nodes = await page.snapshot({ interactiveOnly: args.interactiveOnly ?? false });
