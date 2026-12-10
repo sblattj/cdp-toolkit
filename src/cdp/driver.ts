@@ -20,6 +20,8 @@ import { BEACON_READ_EXPRESSION, BEACON_SOURCE, BeaconSessions, RENDERER_PROBE_E
 import { resolveUid } from "../tools/snapshot.ts";
 import { ContextTracker } from "./contexts.ts";
 import { isTabAsleepError, sendWaking } from "./wake.ts";
+import { drawHiddenForm, HIDDEN_FORM_PROBE_EXPRESSION, hiddenFormEnabled, hiddenFormRaiseAllowed, type HiddenFormProbe, type HiddenFormReport } from "./hiddenForm.ts";
+import { focusDenied } from "../focusPolicy.ts";
 import {
   CONTEXT_AUTO_NEEDS_SELECTOR, autoCandidates, describeContext, parseContextSelector, pickExecutionContext, resolveSettle,
   type ContextEvalRow, type ExecutionContextInfo, type SettleOptions,
@@ -968,6 +970,33 @@ class CdpPageDriver implements PageDriver {
     );
     if (res.exceptionDetails) throw driverError("page-error", exceptionMessage(res.exceptionDetails));
     return unwrap(res.result);
+  }
+  /**
+   * A hidden, blank sign-in page (./hiddenForm.ts): probe the main document, emulate focus on this
+   * page so it draws, and only when allowed raise an ordinary tab for a moment and put the
+   * previously visible tab back. Every command is bounded, so a wedged page costs seconds.
+   */
+  async drawHiddenForm(): Promise<HiddenFormReport | undefined> {
+    if (!hiddenFormEnabled()) return undefined;
+    const isHiddenTarget = this.target.hidden === true || this.target.type === "other";
+    const raiseOk = !isHiddenTarget && hiddenFormRaiseAllowed() && !focusDenied();
+    const raiseSkipped = isHiddenTarget
+      ? "a CDP_HIDDEN_TABS hidden tab cannot be raised in place"
+      : focusDenied() ? "CDP_DENY_FOCUS is on" : !hiddenFormRaiseAllowed() ? "CDP_HIDDEN_FORM_RAISE=1 is not set" : undefined;
+    const targetId = this.target.id;
+    return drawHiddenForm({
+      probe: async () => {
+        const res = await this.conn.send<{ result?: { value?: HiddenFormProbe } }>(
+          "Runtime.evaluate", { expression: HIDDEN_FORM_PROBE_EXPRESSION, returnByValue: true }, { timeoutMs: 2_000 },
+        );
+        return res.result?.value;
+      },
+      setFocusEmulation: async (enabled) => {
+        await this.conn.send("Emulation.setFocusEmulationEnabled", { enabled }, { timeoutMs: 2_000 });
+      },
+      ...(raiseOk ? { raise: () => raiseBriefly(targetId) } : {}),
+      ...(raiseSkipped ? { raiseSkipped } : {}),
+    });
   }
   async evaluate(expression: string, opts?: { args?: readonly unknown[]; awaitPromise?: boolean }): Promise<unknown> {
     // Uncaught, matching tools/evaluate.ts's evaluateScript. resize_page's legacy Runtime.enable is
@@ -1941,6 +1970,51 @@ async function probeOver(conn: PageConnection, timeoutMs: number): Promise<{ res
     return { responsive: false, beaconTs: null };
   } catch {
     return { responsive: false, beaconTs: null };
+  }
+}
+
+/** The page targets (other than `exceptId`) whose document reads "visible" right now: the tab the
+ *  user is looking at, per window. Each probe is bounded and failures count as not visible. */
+async function visiblePageIds(conn: CdpConnection, exceptId: string): Promise<string[]> {
+  const pages = (await listTargets()).filter((t) => t.type === "page" && t.id !== exceptId && !t.hidden).slice(0, 40);
+  const seen = await Promise.all(pages.map(async (t) => {
+    try {
+      const { sessionId } = await conn.send<{ sessionId: string }>("Target.attachToTarget", { targetId: t.id, flatten: true }, { timeoutMs: 1_000 });
+      try {
+        const r = await conn.send<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true }, { timeoutMs: 500, sessionId });
+        return r.result?.value === "visible" ? t.id : undefined;
+      } finally {
+        await conn.send("Target.detachFromTarget", { sessionId }, { timeoutMs: 1_000 }).catch(() => undefined);
+      }
+    } catch {
+      return undefined;
+    }
+  }));
+  return seen.filter((id): id is string => typeof id === "string");
+}
+
+/**
+ * Raise `targetId` for a moment (CDP_HIDDEN_FORM_RAISE=1, ./hiddenForm.ts step 2). Records the tabs
+ * that were visible first, and the returned restore activates them again; both moves run under
+ * keepFrontApp, so on macOS the user's frontmost app is put back too.
+ */
+async function raiseBriefly(targetId: string): Promise<() => Promise<void>> {
+  const conn = await openBrowser();
+  try {
+    const before = await visiblePageIds(conn, targetId);
+    await keepFrontApp(() => conn.send("Target.activateTarget", { targetId }, { timeoutMs: 2_000 }));
+    return async () => {
+      try {
+        await keepFrontApp(async () => {
+          for (const id of before) await conn.send("Target.activateTarget", { targetId: id }, { timeoutMs: 2_000 }).catch(() => undefined);
+        });
+      } finally {
+        conn.close();
+      }
+    };
+  } catch (e) {
+    conn.close();
+    throw e;
   }
 }
 

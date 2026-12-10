@@ -34,6 +34,7 @@
  * behavior outranks the abstraction, these 7 stay two implementations; see the migration report.
  */
 import { focusDenied } from "./focusPolicy.ts";
+import { FORM_CONTROL_ROLES, type HiddenFormReport } from "./cdp/hiddenForm.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
@@ -1111,18 +1112,45 @@ function renderSnapshotLine(n: SnapshotNode, scheme: string): string {
 export async function takeSnapshot(
   driver: BrowserDriver,
   args: { target?: TargetSelector; interactiveOnly?: boolean } & ContextArgs = {},
-): Promise<{ snapshot: string; target: { id: string; url: string; title: string }; nodeCount: number; context?: { id: number; frameId?: string; frameUrl?: string } }> {
+): Promise<{ snapshot: string; target: { id: string; url: string; title: string }; nodeCount: number; context?: { id: number; frameId?: string; frameUrl?: string }; hiddenForm?: HiddenFormReport }> {
   if (args.context === "auto") throw new SharedToolError(`take_snapshot: ${CONTEXT_AUTO_NEEDS_SELECTOR}`);
   assertContextSupport(driver, "take_snapshot", wantsContext(args));
   return withPage(driver, args.target, async (page) => {
     const ctx = await applyContext(page, "take_snapshot", args);
-    const nodes = await page.snapshot({ interactiveOnly: args.interactiveOnly ?? false });
+    let nodes = await page.snapshot({ interactiveOnly: args.interactiveOnly ?? false });
+    // A hidden tab with no form control may be a sign-in page that draws only while visible.
+    const hiddenForm = page.drawHiddenForm && !nodes.some((n) => FORM_CONTROL_ROLES.has(n.role))
+      ? await page.drawHiddenForm().catch(() => undefined)
+      : undefined;
+    if (hiddenForm?.drawn) nodes = await page.snapshot({ interactiveOnly: args.interactiveOnly ?? false });
     const scheme = page.browser.scheme;
-    return { snapshot: nodes.map((n) => renderSnapshotLine(n, scheme)).join("\n"), target: target3(page.info), nodeCount: nodes.length, ...ctx };
+    return {
+      snapshot: nodes.map((n) => renderSnapshotLine(n, scheme)).join("\n"), target: target3(page.info), nodeCount: nodes.length, ...ctx,
+      ...(hiddenForm ? { hiddenForm } : {}),
+    };
   });
 }
 
 /* ------------------------------ interaction (8) ------------------------------ */
+
+/**
+ * Run an element action; when it fails on a hidden tab whose page drew no form control (a sign-in
+ * page that draws only while visible, ./cdp/hiddenForm.ts), make the page draw and run it ONCE more.
+ * The success result then carries `hiddenForm`; a failure that is still blank gets the hint
+ * appended to its message, keeping its type and code. Any other failure passes through untouched.
+ */
+async function withHiddenFormRetry<T extends object>(page: PageDriver, act: () => Promise<T>): Promise<T & { hiddenForm?: HiddenFormReport }> {
+  try {
+    return await act();
+  } catch (e) {
+    if (!page.drawHiddenForm) throw e;
+    const report = await page.drawHiddenForm().catch(() => undefined);
+    if (!report) throw e;
+    if (report.drawn) return { ...(await act()), hiddenForm: report };
+    if (e instanceof Error) e.message = `${e.message}\n${report.hint}`;
+    throw e;
+  }
+}
 
 /**
  * In-page source that names the element `this` is, as a snapshot-style `role "name"` string
@@ -1178,14 +1206,16 @@ function elementField(element: string | undefined): { element?: string } {
 export async function click(
   driver: BrowserDriver,
   args: { target?: TargetSelector; uid?: DriverUid; selector?: string; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: string[] } & ContextArgs,
-): Promise<{ clicked: true; element?: string; x: number; y: number; context?: { id: number; frameId?: string; frameUrl?: string } }> {
+): Promise<{ clicked: true; element?: string; x: number; y: number; context?: { id: number; frameId?: string; frameUrl?: string }; hiddenForm?: HiddenFormReport }> {
   const loc = locatorOf(args);
   assertContextSupport(driver, "click", wantsContext(args));
   return withPage(driver, args.target, async (page) => {
     const ctx = await applyContext(page, "click", args, cssOf(loc));
-    const element = await describeElement(page, loc);
-    const { x, y } = await page.click(loc, { button: args.button ?? "left", clickCount: args.clickCount ?? 1, modifiers: args.modifiers });
-    return { clicked: true, ...elementField(element), x, y, ...ctx };
+    return withHiddenFormRetry(page, async () => {
+      const element = await describeElement(page, loc);
+      const { x, y } = await page.click(loc, { button: args.button ?? "left", clickCount: args.clickCount ?? 1, modifiers: args.modifiers });
+      return { clicked: true as const, ...elementField(element), x, y, ...ctx };
+    });
   });
 }
 
@@ -1356,22 +1386,24 @@ function inputPathField(path: void | TextInputPath): { inputPath?: TextInputPath
   return path && path !== "trusted" ? { inputPath: path } : {};
 }
 
-export async function fill(driver: BrowserDriver, args: { target?: TargetSelector; uid?: DriverUid; selector?: string; value: string } & ContextArgs): Promise<{ filled: true; element?: string; value: string; inputPath?: TextInputPath; context?: { id: number; frameId?: string; frameUrl?: string } }> {
+export async function fill(driver: BrowserDriver, args: { target?: TargetSelector; uid?: DriverUid; selector?: string; value: string } & ContextArgs): Promise<{ filled: true; element?: string; value: string; inputPath?: TextInputPath; context?: { id: number; frameId?: string; frameUrl?: string }; hiddenForm?: HiddenFormReport }> {
   if (typeof args.value !== "string") throw new SharedToolError("fill requires a string { value }");
   const loc = locatorOf(args);
   assertContextSupport(driver, "fill", wantsContext(args));
   return withPage(driver, args.target, async (page) => {
     const ctx = await applyContext(page, "fill", args, cssOf(loc));
-    const element = await describeElement(page, loc);
-    const path = await page.setValue(loc, args.value);
-    return { filled: true, ...elementField(element), value: args.value, ...inputPathField(path), ...ctx };
+    return withHiddenFormRetry(page, async () => {
+      const element = await describeElement(page, loc);
+      const path = await page.setValue(loc, args.value);
+      return { filled: true as const, ...elementField(element), value: args.value, ...inputPathField(path), ...ctx };
+    });
   });
 }
 
 export async function fillForm(
   driver: BrowserDriver,
   args: { target?: TargetSelector; fields: Array<{ uid?: DriverUid; selector?: string; value: string }> } & ContextArgs,
-): Promise<{ filled: number; fields: number; elements: Array<string | null>; inputPaths?: TextInputPath[]; context?: { id: number; frameId?: string; frameUrl?: string } }> {
+): Promise<{ filled: number; fields: number; elements: Array<string | null>; inputPaths?: TextInputPath[]; context?: { id: number; frameId?: string; frameUrl?: string }; hiddenForm?: HiddenFormReport }> {
   if (!Array.isArray(args.fields) || args.fields.length === 0) throw new SharedToolError("fill_form requires a non-empty { fields } array");
   assertContextSupport(driver, "fill_form", wantsContext(args));
   return withPage(driver, args.target, async (page) => {
@@ -1381,6 +1413,14 @@ export async function fillForm(
     let filled = 0;
     const elements: Array<string | null> = [];
     const paths: TextInputPath[] = [];
+    // A hidden, blank sign-in page: make it draw before the first write, so a retry never writes
+    // a field twice. Only when the first field's locator does not resolve.
+    let hiddenForm: HiddenFormReport | undefined;
+    if (page.drawHiddenForm) {
+      const firstLoc = locatorOf(first);
+      const found = await page.callOnElement(firstLoc, "function(){return true;}").then(() => true, () => false);
+      if (!found) hiddenForm = await page.drawHiddenForm().catch(() => undefined);
+    }
     for (const f of args.fields) {
       if (typeof f.value !== "string") throw new SharedToolError("each fill_form field requires a string value");
       const loc = locatorOf(f);
@@ -1389,19 +1429,24 @@ export async function fillForm(
       filled++;
     }
     // Per field, in order, and only when some field went a non-trusted way.
-    return { filled, fields: args.fields.length, elements, ...(paths.some((p) => p !== "trusted") ? { inputPaths: paths } : {}), ...ctx };
+    return {
+      filled, fields: args.fields.length, elements, ...(paths.some((p) => p !== "trusted") ? { inputPaths: paths } : {}), ...ctx,
+      ...(hiddenForm ? { hiddenForm } : {}),
+    };
   });
 }
 
-export async function typeText(driver: BrowserDriver, args: { target?: TargetSelector; uid?: DriverUid; selector?: string; text: string } & ContextArgs): Promise<{ typed: true; element?: string; text: string; inputPath?: TextInputPath; context?: { id: number; frameId?: string; frameUrl?: string } }> {
+export async function typeText(driver: BrowserDriver, args: { target?: TargetSelector; uid?: DriverUid; selector?: string; text: string } & ContextArgs): Promise<{ typed: true; element?: string; text: string; inputPath?: TextInputPath; context?: { id: number; frameId?: string; frameUrl?: string }; hiddenForm?: HiddenFormReport }> {
   if (typeof args.text !== "string") throw new SharedToolError("type_text requires a string { text }");
   const loc = locatorOf(args);
   assertContextSupport(driver, "type_text", wantsContext(args));
   return withPage(driver, args.target, async (page) => {
     const ctx = await applyContext(page, "type_text", args, cssOf(loc));
-    const element = await describeElement(page, loc);
-    const path = await page.typeText(loc, args.text);
-    return { typed: true, ...elementField(element), text: args.text, ...inputPathField(path), ...ctx };
+    return withHiddenFormRetry(page, async () => {
+      const element = await describeElement(page, loc);
+      const path = await page.typeText(loc, args.text);
+      return { typed: true as const, ...elementField(element), text: args.text, ...inputPathField(path), ...ctx };
+    });
   });
 }
 

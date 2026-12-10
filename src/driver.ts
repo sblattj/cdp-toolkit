@@ -64,6 +64,7 @@ import type { ToolName } from "./index.ts";
 // rather than minting a second state location.
 import { leaseDir } from "./leases.ts";
 import type { TargetSelector } from "./types.ts";
+import type { HiddenFormReport } from "./cdp/hiddenForm.ts";
 import type { ContextEvalRow, ExecutionContextInfo, SettleOptions } from "./contexts.ts";
 
 /* ---------------------------------- uids ---------------------------------- */
@@ -962,6 +963,11 @@ export interface PageDriver {
   pressKey(press: KeyPress): Promise<void | { delivered: boolean }>;
   /** Attach absolute file paths to a file input. */
   setFiles(loc: ElementLocator, files: readonly string[]): Promise<void>;
+  /** A hidden tab whose page has drawn no form control (a visibility-gated sign-in page): make it
+   *  draw (focus emulation, then an opt-in brief raise) and report. undefined when the page is
+   *  visible or already has controls. Chrome only (./cdp/hiddenForm.ts); optional, so a driver
+   *  without it just gets no wake and no hint. */
+  drawHiddenForm?(): Promise<HiddenFormReport | undefined>;
 
   /* rendering */
   /** Returns raw image bytes. Artifact naming and writing stay in the tool. Under
