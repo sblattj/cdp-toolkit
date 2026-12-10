@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.15.1] - 2026-12-10
+
 ### Fixed
 
 - **A sign-in page that stays blank in a background or hidden tab now draws, and the result says why.** Some identity-provider login pages only draw their form while the tab is visible, so in a background tab (or a `CDP_HIDDEN_TABS` tab) `take_snapshot` showed no textbox and `fill` failed with "matched no element". On Chromium, when a hidden page has no form control and next to no text, `take_snapshot` (and `fill`, `fill_form`, `type_text` and `click` when their element is missing) now emulates focus on that page for a moment, without raising any tab or window, and takes the tree again or runs the action once more. The result carries `hiddenForm {drawn, via, elapsedMs, hint}`; when the page still draws nothing, the hint names the fix (`select_page {focus:true}`). `CDP_HIDDEN_FORM=0` turns this off, `CDP_HIDDEN_FORM_RAISE=1` also allows a brief raise of an ordinary tab that puts the previously visible tab back, and `CDP_HIDDEN_FORM_WAIT_MS` (default 1500) bounds each wait. A hidden page with real text pays one probe and nothing more. Live proof: `bun run hidden-form:smoke` on a throwaway headless browser.
