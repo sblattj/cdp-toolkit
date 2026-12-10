@@ -85,15 +85,16 @@ export interface HiddenFormReport {
 
 /** The in-page probe. Counts controls and text fields in open shadow roots too, as many sign-in
  *  widgets use them, and looks for a rendered, empty sign-in container (getClientRects drops a
- *  display:none placeholder such as a closed login dialog). */
+ *  display:none placeholder such as a closed login dialog). Decorative names (login-bg-image,
+ *  applogin-background, a logo or banner) never count: real sign-in pages carry empty ones. */
 export const HIDDEN_FORM_PROBE_EXPRESSION =
   "(function(){var Q='input:not([type=hidden]),textarea,select,button,[contenteditable]:not([contenteditable=false])';" +
   "var T='input:not([type]),input[type=text],input[type=email],input[type=password],input[type=tel],input[type=number],input[type=search],input[type=url],textarea';" +
-  "var n=0,ti=0,es=false,box=/sign-?in|log-?in/i;" +
+  "var n=0,ti=0,es=false,box=/sign-?in|log-?in/i,deco=/bg|background|image|img|logo|banner|icon/i;" +
   "var walk=function(root){n+=root.querySelectorAll(Q).length;ti+=root.querySelectorAll(T).length;var all=root.querySelectorAll('*');" +
   "for(var i=0;i<all.length&&i<5000;i++){var el=all[i];if(el.shadowRoot)walk(el.shadowRoot);" +
   "if(!es){var k=(el.id||'')+' '+(typeof el.className==='string'?el.className:'');" +
-  "if(box.test(k)&&!(el.textContent||'').trim()&&!el.querySelector('input,textarea,select,button,iframe,form,[contenteditable]')&&!el.shadowRoot&&el.getClientRects().length>0)es=true;}}};" +
+  "if(box.test(k)&&!deco.test(k)&&!(el.textContent||'').trim()&&!el.querySelector('input,textarea,select,button,iframe,form,[contenteditable]')&&!el.shadowRoot&&el.getClientRects().length>0)es=true;}}};" +
   "try{walk(document);}catch(e){}" +
   "var t=0;try{t=(document.body?document.body.innerText||'':'').replace(/\\s+/g,' ').trim().length;}catch(e){}" +
   "return {visibility:document.visibilityState,controls:n,textLength:Math.min(t,100000),textInputs:ti,emptySignIn:es};})()";

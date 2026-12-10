@@ -15,6 +15,8 @@
  *   3. control: a hidden content page navigates with no hiddenForm
  *   4. control: a hidden long content page with an empty, rendered login placeholder: no hiddenForm
  *  4b. control: a short hidden status page ("OK", no form): no hiddenForm and no wait
+ *  4c. control: a drawn button-only sign-in page (no text field) with empty, rendered decorative
+ *      elements named login-bg-image / applogin-background: no hiddenForm and no wait
  *   5. without CDP_HIDDEN_FORM_RAISE, /signin-second: drawn:false, the hint names the env var, and
  *      the human's visible tab sees ZERO visibilitychange events (nothing was fronted)
  *   6. wait_for on /signin-second without the env var: the timeout error carries the hint
@@ -55,6 +57,12 @@ const ARTICLE_WITH_LOGIN_PLACEHOLDER =
   `<!doctype html><title>News</title><body><nav><div class="login-slot"></div></nav><article>` +
   `${"A long news article with plenty of text and an unused, empty login slot in its nav bar. ".repeat(40)}</article>`;
 /** The human's tab: records every visibilitychange so a front of another tab can be seen. */
+const DRAWN_WITH_DECOR =
+  "<!doctype html><title>Sign in</title><body>" +
+  "<div id='login-bg-image' class='login-bg-image' style='width:100%;height:40px'></div>" +
+  "<div class='applogin-background' style='width:100%;height:20px'></div>" +
+  "<main><h1>sso.example.com</h1><p>Choose how to verify</p><button>Use a security key</button><button>Get a push</button></main>";
+
 const HUMAN_PAGE = `<!doctype html><title>Human tab</title><body><p>The tab a person is reading.</p><script>
   window.__vc = [];
   document.addEventListener("visibilitychange", function () { window.__vc.push(document.visibilityState); });
@@ -81,6 +89,7 @@ async function main(): Promise<void> {
         : path === "/article" ? ARTICLE_PAGE
         : path === "/news" ? ARTICLE_WITH_LOGIN_PLACEHOLDER
         : path === "/human" ? HUMAN_PAGE
+        : path === "/drawn-bg" ? DRAWN_WITH_DECOR
         : path === "/status" ? "<!doctype html><title>Status</title><body><p>OK</p>"
         : "<!doctype html><title>blank</title>";
       return new Response(body, { headers: { "content-type": "text/html" } });
@@ -155,6 +164,13 @@ async function main(): Promise<void> {
     const n4b = await navigate({ target: d2, url: `${origin}/status` });
     const ms4b = Date.now() - t4b;
     verdict("4b control: short status page gets no hiddenForm and no wait", !("hiddenForm" in n4b) && ms4b < 1000, { ms: ms4b, hiddenForm: n4b.hiddenForm ?? null });
+
+    // 4c. control: a drawn button-only sign-in page whose empty decorative divs match the name pattern
+    const d3 = await bg();
+    const t4c = Date.now();
+    const n4c = await navigate({ target: d3, url: `${origin}/drawn-bg` });
+    const ms4c = Date.now() - t4c;
+    verdict("4c control: drawn page with empty login-bg/background decor gets no hiddenForm and no wait", !("hiddenForm" in n4c) && ms4c < 1000, { ms: ms4c, hiddenForm: n4c.hiddenForm ?? null });
 
     // 5. no env var: the second-visible page is never fronted
     await ev(human, "window.__vc = [], 0");
