@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.16.0] - 2026-12-16
+
 ### Added
 
 - **The toolkit now tells which browser it is connected to and applies that browser's quirks by itself.** Vivaldi's `/json/version` reports plain Chrome, so the toolkit reads the target list instead, once per browser run: Vivaldi always lists its own UI extension there. On Vivaldi the MCP server now opens hidden tabs with `CDP_HIDDEN_TABS` unset (Vivaldi brings itself to the front for an ordinary background tab), and `list_tab_groups`, `group_tabs` and `ungroup_tabs` refuse up front with `Vivaldi does not support Chrome tab groups`, without installing the helper extension. Other browsers are unchanged. `CDP_HIDDEN_TABS=never` (also `0`, `false`, `no`, `off`) turns hidden tabs off, `always` turns them on everywhere as before, and the new `CDP_BROWSER=vivaldi|chromium` overrides the detection. A target list that cannot be read means no quirk, and the next call tries again. Live proof: `bun run browser-quirks:smoke` on a throwaway headless browser, which also shows that a sign-in made in a hidden tab reaches an ordinary tab at once and survives a restart as far as the same sign-in in an ordinary tab (hidden tabs use the default browser context). Fixes #38.
