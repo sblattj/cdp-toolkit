@@ -108,7 +108,7 @@ try {
     const hid = { cookie: seen.includes("sid=abc123"), ls: / ls=t1/.test(seen) };
     const ctl = { cookie: seen.includes("ctl=abc123"), ls: /ctl_ls=t1/.test(seen) };
     check("after a restart the hidden tab's sign-in persisted the same as an ordinary tab's", hid.cookie === ctl.cookie && hid.ls === ctl.ls, `${seen} hidden=${JSON.stringify(hid)} ordinary=${JSON.stringify(ctl)}`);
-    check("and the restart kept a sign-in at all (localStorage at least)", hid.ls, seen);
+    check("and the restart kept the whole sign-in (the browser was closed with Browser.close)", hid.cookie && hid.ls && ctl.cookie && ctl.ls, seen);
   }
 } finally {
   await reader.client.close().catch(() => undefined);

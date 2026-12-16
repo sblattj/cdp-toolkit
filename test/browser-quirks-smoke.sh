@@ -16,6 +16,17 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/browser-quirks-smoke.XXXXXX")"
 pid=""
 stop_browser() {
   if [ -n "$pid" ]; then
+    # Browser.close first, so the profile (cookies included) is written the way a person's quit
+    # writes it; a plain kill can drop cookies the browser had not flushed yet.
+    CDP_BASE="${CDP_BASE:-}" bun -e '
+      const b = process.env.CDP_BASE; if (!b) process.exit(0);
+      const { webSocketDebuggerUrl: u } = await (await fetch(b + "/json/version")).json();
+      const ws = new WebSocket(u);
+      await new Promise((r) => { ws.onopen = r; setTimeout(r, 3000); });
+      ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+      await new Promise((r) => setTimeout(r, 500));
+    ' 2>/dev/null || true
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     pid=""
