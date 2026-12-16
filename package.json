@@ -99,7 +99,8 @@
     "tab-groups:smoke": "bun run ./test/tab-groups-smoke.ts",
     "tab-grouping:smoke": "bun run ./test/tab-grouping-smoke.ts",
     "close-on-exit:smoke": "bun run ./test/close-on-exit-smoke.ts",
-    "discarded:smoke": "bash ./test/discarded-tab-smoke.sh"
+    "discarded:smoke": "bash ./test/discarded-tab-smoke.sh",
+    "browser-quirks:smoke": "bash ./test/browser-quirks-smoke.sh"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.0.0",

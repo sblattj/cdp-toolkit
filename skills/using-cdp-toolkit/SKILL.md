@@ -274,7 +274,7 @@ A broad `take_snapshot`/`innerText` dump on a credentials page serializes reveal
 
 ## Tab groups (Chrome-family only)
 
-`list_tab_groups`, `group_tabs`, `ungroup_tabs` read and build the browser's real tab groups (the colored chips in the tab strip). They install a small helper extension on first use (it stays in the profile) and need the browser on this machine. Absent under Firefox; on Vivaldi `group_tabs` fails with an error (it uses its own tab stacks).
+`list_tab_groups`, `group_tabs`, `ungroup_tabs` read and build the browser's real tab groups (the colored chips in the tab strip). They install a small helper extension on first use (it stays in the profile) and need the browser on this machine. Absent under Firefox; on Vivaldi (detected by itself) they refuse up front without installing anything (it uses its own tab stacks).
 
 - **Find tabs first:** `list_tab_groups {includeUngrouped:true}` gives every window's groups and loose tabs with `tabId` and CDP `targetId`.
 - **Select with exactly one of** `tabIds`, `targetIds`, `urlMatch` (plus `groupId` on `ungroup_tabs`). `urlMatch` is a substring, so check its match set before grouping.

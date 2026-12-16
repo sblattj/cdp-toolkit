@@ -13,7 +13,8 @@ import { whyKept, whyKeptNow } from "./untouchedClose.ts";
 import { keepFrontApp } from "../frontApp.ts";
 import type { Target, TargetSelector } from "../types.ts";
 import { chromeLeaseBackend, isLongLivedProcess, LeaseConflictError } from "../leases.ts";
-import { assertUrlOpensIn, crashesHiddenTab, disposeHiddenTabs, existingHiddenTabOwner, hiddenTabOwner, hiddenTabsRequested, type HiddenTabOwner } from "./hiddenTabs.ts";
+import { assertUrlOpensIn, crashesHiddenTab, disposeHiddenTabs, existingHiddenTabOwner, hiddenTabOwner, hiddenTabsMode, type HiddenTabOwner } from "./hiddenTabs.ts";
+import { detectBrowser } from "./browserKind.ts";
 import { disposePopupWatchers, popupWatcher } from "./popupWatch.ts";
 import { currentEndpoint } from "../endpoints.ts";
 import { BEACON_READ_EXPRESSION, BEACON_SOURCE, BeaconSessions, RENDERER_PROBE_EXPRESSION, RENDERER_PROBE_TIMEOUT_MS, sendInput } from "../activity.ts";
@@ -2160,12 +2161,17 @@ export async function createSettledTarget(
   }
 }
 /**
- * Hidden tabs are on: CDP_HIDDEN_TABS=always AND this is the long-lived MCP server. Under the
+ * Hidden tabs are on: this is the long-lived MCP server AND either CDP_HIDDEN_TABS=always, or it is
+ * unset (auto) and the browser's quirks call for them (Vivaldi, ./browserKind.ts, #38). Under the
  * one-shot CLI a hidden tab would die with the process that created it at exit, so the CLI keeps
  * the visible path whatever the env says, the same carve-out requireLease makes (../leases.ts).
+ * A failed detection means no hidden tabs, the behavior before detection existed.
  */
-export function hiddenTabsEnabled(): boolean {
-  return hiddenTabsRequested() && isLongLivedProcess();
+export async function hiddenTabsEnabled(): Promise<boolean> {
+  if (!isLongLivedProcess()) return false;
+  const mode = hiddenTabsMode();
+  if (mode !== "auto") return mode === "always";
+  return (await detectBrowser())?.quirks.hiddenTabs === true;
 }
 
 /** The current endpoint's hidden-tab owner, created on first use. */
@@ -2197,10 +2203,11 @@ class CdpBrowserDriver implements BrowserDriver {
     return filtered.map((t) => ({ id: t.id, url: t.url, title: t.title, type: t.type, ...(t.hidden ? { hidden: true } : {}) }));
   }
   async newPage(url?: string, opts?: { focus?: boolean }): Promise<PageInfo> {
-    // CDP_HIDDEN_TABS=always (MCP server only): a hidden target on the held owner connection, which
-    // never brings the browser app forward. focus:true keeps the visible path below, and so does a
-    // chrome:// page, which can crash the browser in a hidden target (#29).
-    if (opts?.focus !== true && hiddenTabsEnabled() && !crashesHiddenTab(url ?? "")) {
+    // Hidden tabs (MCP server only; Vivaldi by detection, or CDP_HIDDEN_TABS=always): a hidden target
+    // on the held owner connection, which never brings the browser app forward. focus:true keeps the
+    // visible path below, and so does a chrome:// page, which can crash the browser in a hidden
+    // target (#29). Both are checked first, so they never pay for detection.
+    if (opts?.focus !== true && !crashesHiddenTab(url ?? "") && await hiddenTabsEnabled()) {
       const id = await currentHiddenOwner().create(url ?? "about:blank");
       return { id, url: url ?? "about:blank", title: "", hidden: true };
     }

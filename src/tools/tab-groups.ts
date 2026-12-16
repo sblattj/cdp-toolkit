@@ -35,6 +35,8 @@
  *     shows no UI); remove it from the browser's extensions page if unwanted.
  *   - These tools do not consult tab leases: grouping changes a tab's place in the tab strip, not
  *     the page, so a tab another agent holds can still be grouped.
+ *   - Vivaldi (detected, ../cdp/browserKind.ts) is refused up front with "does not support Chrome tab
+ *     groups", before the helper is installed: it answers chrome.tabs.group but keeps its own stacks.
  *   - Chrome backend only (capability "browser.tabGroups"). WebDriver BiDi has no way to evaluate
  *     in an extension's background context, so the tools are absent under Firefox.
  */
@@ -44,6 +46,7 @@ import { join } from "node:path";
 import { CdpError, listTargets, openBrowser, withPage } from "../client.ts";
 import { withToolName } from "../agent-grid/activity.ts";
 import { currentEndpoint } from "../endpoints.ts";
+import { browserLabel, detectBrowser } from "../cdp/browserKind.ts";
 
 /** Artifact root, captured at import like every other module here (screencast, heap, ...). */
 const ARTIFACT_DIR = process.env.CDP_ARTIFACT_DIR ?? "/tmp/cdp-toolkit";
@@ -461,6 +464,16 @@ async function installHelper(): Promise<string> {
 }
 
 async function callHelper<T>(op: "list" | "group" | "ungroup" | "assign", args: object): Promise<T> {
+  // A browser known to have no Chrome tab groups is refused before the helper is installed in its
+  // profile (#38). The message keeps "does not support Chrome tab groups", which assignTabGroup reads
+  // as unsupported. Detection failing means "try", the behavior before detection existed.
+  const browser = await detectBrowser();
+  if (browser && !browser.quirks.tabGroups) {
+    throw new CdpError(
+      `${browserLabel(browser.name)} does not support Chrome tab groups: it answers chrome.tabs.group but keeps its own tab stacks. ` +
+        `Detected from ${browser.via === "env" ? "CDP_BROWSER" : "its UI extension in the target list"}; the helper extension was not installed.`,
+    );
+  }
   const id = await ensureHelper();
   return (await evalIn(id, `self.cdpToolkitTabGroups.${op}(${JSON.stringify(args)})`)) as T;
 }

@@ -1,12 +1,13 @@
 /**
- * Hidden tabs (CDP_HIDDEN_TABS=always, MCP server only): new_page without focus:true opens a
+ * Hidden tabs (MCP server only; on Vivaldi by itself, elsewhere with CDP_HIDDEN_TABS=always): new_page without focus:true opens a
  * `Target.createTarget {background:true, hidden:true}` target that never becomes visible, so the
  * browser APP never comes to the front of the user's screen.
  *
- * NOT THE DEFAULT, AND NOT WHAT CDP_HIDDEN_TABS=1 MEANS ANY MORE. On Helium 0.22 (Chromium 158) a
- * plain {background:true} tab already leaves both the front app and the active tab alone, so 1 (and
- * true/yes/on) now opens those: a tab the user can see in the tab strip and close. `always` is for a
- * browser that still comes forward on a background create, such as Vivaldi.
+ * ON BY BROWSER, NOT BY DEFAULT. On Helium 0.22 (Chromium 158) a plain {background:true} tab already
+ * leaves both the front app and the active tab alone, so there the MCP server opens those: a tab the
+ * user can see in the tab strip and close. Vivaldi still comes forward on a background create, so
+ * with CDP_HIDDEN_TABS unset the server detects Vivaldi (./browserKind.ts, #38) and opens hidden
+ * tabs there. `always` forces them on any browser, `never` turns them off (see hiddenTabsMode).
  *
  * WHY. Measured on Vivaldi (Chromium 156; again on 8.3) by sampling `lsappinfo front` around raw CDP calls:
  * createTarget with {background:true}, {background:true, focus:false}, {newWindow:true,
@@ -30,7 +31,11 @@
  *     in force once it is gone (measured). The device pixel ratio is read from the tab itself
  *     before the override: a hidden tab reports the real screen's devicePixelRatio (2 on a Retina
  *     Mac) even at 0x0.
- *   - It shares the default browser context, so cookies and logins carry over.
+ *   - It shares the default browser context, so cookies and logins carry over: createTarget gets
+ *     no browserContextId. Measured on Vivaldi 8.3 and Helium (headless): its browserContextId is
+ *     the default one; an HttpOnly cookie plus localStorage set by a page in a hidden tab are seen
+ *     by an ordinary tab at once, and after a browser restart they persist exactly as far as the
+ *     same sign-in made in an ordinary tab (test/browser-quirks-smoke.sh).
  *   - Target.activateTarget / Page.bringToFront return ok and show nothing, and window.open from
  *     it opens nothing. So a hidden tab cannot be revealed in place; see the driver's activatePage.
  *
@@ -67,10 +72,22 @@ export const FALLBACK_DEVICE_SCALE_FACTOR = 2;
 /** Bound on each owner-side command, so a wedged browser costs seconds, never a hang. */
 const OWNER_COMMAND_TIMEOUT_MS = 5_000;
 
-/** CDP_HIDDEN_TABS is `always`. 1/true/yes/on mean ordinary background tabs, the same as unset (see
- *  the header). Read per call, so a test can flip it. */
+/** How CDP_HIDDEN_TABS asks for hidden tabs. Read per call, so a test can flip it.
+ *  - `always`: hidden tabs on any browser.
+ *  - `never` (also 0/false/no/off): never.
+ *  - `auto` (unset, empty, `auto`, and 1/true/yes/on, which since 3.12.0 meant the same as unset):
+ *    hidden tabs only on a browser whose quirks call for them, Vivaldi today (./browserKind.ts, #38). */
+export type HiddenTabsMode = "always" | "never" | "auto";
+const NEVER = new Set(["never", "0", "false", "no", "off"]);
+export function hiddenTabsMode(): HiddenTabsMode {
+  const v = (process.env.CDP_HIDDEN_TABS ?? "").trim().toLowerCase();
+  if (v === "always") return "always";
+  return NEVER.has(v) ? "never" : "auto";
+}
+
+/** CDP_HIDDEN_TABS is `always`. */
 export function hiddenTabsRequested(): boolean {
-  return (process.env.CDP_HIDDEN_TABS ?? "").trim().toLowerCase() === "always";
+  return hiddenTabsMode() === "always";
 }
 
 /** chrome: plus the names Chromium browsers give the same pages. vivaldi: was seen to crash like
