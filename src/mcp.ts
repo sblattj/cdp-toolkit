@@ -15,7 +15,8 @@
  *
  * Launch: `bunx -y cdp-toolkit`  (or `bun run src/mcp.ts` from a checkout)
  *   HTTP:  `bun run src/mcp.ts --transport streamable-http [--port 3000] [--host 127.0.0.1]`
- * Config:  CDP_BASE (default http://127.0.0.1:9222), CDP_ENDPOINTS / CDP_ENDPOINTS_FILE (named
+ * Config:  CDP_BASE (default http://127.0.0.1:9222; CDP_PORT moves only the port, and inside
+ *          WSL 2 the host is the Windows side, see src/wsl.ts), CDP_ENDPOINTS / CDP_ENDPOINTS_FILE (named
  *          endpoints, Chrome only; see src/endpoints.ts), CDP_TIMEOUT_MS, CDP_ARTIFACT_DIR,
  *          CDP_TOOL_PROFILE (`full` — the default — advertises every group; `core` advertises
  *          just the 12 everyday tools; or a comma-separated group list, e.g. `core,network`.

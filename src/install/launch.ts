@@ -11,8 +11,9 @@
  *       Exit 0.
  *   cdp browser-launch --browser <choice> [--port <n>] [--profile-dir <dir>]
  *                      [--timeout-ms <n>] [--dry-run] [--json]
- *       starts the browser detached with its debug port open and waits until the port takes a
- *       TCP connection from here. Prints the endpoint (`http://host:port`, or the ws URL for
+ *       starts the browser detached with its debug port open and waits until the browser answers
+ *       over HTTP from here (Chromium: /json/version with a Browser field; Firefox: any HTTP
+ *       reply). A bare TCP accept is not enough: a Windows portproxy accepts with nothing behind it. Prints the endpoint (`http://host:port`, or the ws URL for
  *       Firefox); --json prints {"endpoint","browser","binary","args","alreadyRunning"}.
  *       Exit codes:
  *         0  the port answers (just launched, or it already did: nothing is started then)
@@ -28,15 +29,15 @@ import { homedir } from "node:os";
 import { isWsl, realWslProbe, windowsToWslPath, wslBrowserHost, wslNetworkingMode, type WslProbe } from "../wsl.ts";
 import { browserLaunchArgs, detectBrowser, type BrowserChoice } from "./browser.ts";
 
-export const BROWSER_CHOICES: readonly BrowserChoice[] = ["arc", "chrome", "edge", "firefox", "vivaldi", "helium"];
+export const BROWSER_CHOICES: readonly BrowserChoice[] = ["arc", "brave", "chrome", "edge", "firefox", "vivaldi", "helium"];
 
 export interface LaunchDeps {
   env?: NodeJS.ProcessEnv;
   wslProbe?: WslProbe;
   /** Start the process detached. Test seam. */
   spawnDetached?: (binary: string, args: string[]) => void;
-  /** Does host:port take a TCP connection right now? Test seam. */
-  portOpen?: (host: string, port: number) => Promise<boolean>;
+  /** Is the browser answering on host:port right now? Test seam. */
+  portOpen?: (host: string, port: number, firefox: boolean) => Promise<boolean>;
   sleep?: (ms: number) => Promise<void>;
   stdout?: (s: string) => void;
   stderr?: (s: string) => void;
@@ -48,17 +49,50 @@ function defaultSpawn(binary: string, args: string[]): void {
   child.unref();
 }
 
-function defaultPortOpen(host: string, port: number): Promise<boolean> {
+/**
+ * One HTTP request over a raw socket, so it works the same under node and bun. Chromium must
+ * answer /json/version with JSON naming a Browser; Firefox's BiDi port has no /json, so for it any
+ * HTTP status line counts. A listener that accepts and closes (a portproxy with no browser
+ * behind it) or answers something else is "not yet".
+ */
+export function browserAnswers(host: string, port: number, firefox: boolean, timeoutMs = 1_500): Promise<boolean> {
   return new Promise((resolve) => {
+    let buf = "";
+    let settled = false;
     const sock = connect({ host, port });
     const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
       sock.destroy();
       resolve(ok);
     };
-    sock.setTimeout(1_000, () => done(false));
-    sock.once("connect", () => done(true));
+    const judge = () => {
+      if (!/^HTTP\/1\.[01] \d{3}/.test(buf)) return false;
+      if (firefox) return true;
+      if (!/^HTTP\/1\.[01] 200/.test(buf)) return false;
+      const body = buf.slice(buf.indexOf("\r\n\r\n") + 4);
+      return /"Browser"\s*:/.test(body);
+    };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once("connect", () => {
+      const hostHeader = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+      sock.write(`GET ${firefox ? "/" : "/json/version"} HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\n\r\n`);
+    });
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      // Judge as bytes arrive: Chromium keeps the socket open after replying, Connection: close
+      // or not, so waiting for "end" would time out against a browser that answered at once.
+      if (judge()) done(true);
+      else if (buf.length > 65_536) done(false);
+    });
+    sock.once("end", () => done(judge()));
+    sock.once("close", () => done(judge()));
     sock.once("error", () => done(false));
   });
+}
+
+function defaultPortOpen(host: string, port: number, firefox: boolean): Promise<boolean> {
+  return browserAnswers(host, port, firefox);
 }
 
 interface LaunchArgs {
@@ -183,7 +217,8 @@ export async function runBrowserLaunch(argv: string[], deps: LaunchDeps = {}): P
     out(args.json ? report(false) : `${[info.binary, ...launchArgs].map((t) => (/\s/.test(t) ? `"${t}"` : t)).join(" ")}\n`);
     return 0;
   }
-  if (await portOpen(host, port)) {
+  const firefox = choice === "firefox";
+  if (await portOpen(host, port, firefox)) {
     out(report(true));
     return 0;
   }
@@ -205,7 +240,7 @@ export async function runBrowserLaunch(argv: string[], deps: LaunchDeps = {}): P
 
   const deadline = Date.now() + args.timeoutMs;
   while (Date.now() < deadline) {
-    if (await portOpen(host, port)) {
+    if (await portOpen(host, port, firefox)) {
       out(report(false));
       return 0;
     }

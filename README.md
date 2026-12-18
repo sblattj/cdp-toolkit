@@ -238,7 +238,7 @@ await TOOLS.navigate_page({ target: "index:0", url: "https://example.com" });
 |---|---|---|
 | `CDP_BASE` | `http://127.0.0.1:9222` | DevTools HTTP origin (drives discovery + the lighthouse `--port`). The endpoint named `default` when named endpoints are configured. |
 | `CDP_PORT` | `9222` | Port of the default endpoint when `CDP_BASE` is unset; the host stays `127.0.0.1`, or the Windows host inside WSL 2. See "WSL 2" below. |
-| `CDP_WSL` / `CDP_WSL_HOST` / `CDP_WSL_NETWORKING` | auto | Inside WSL 2: `CDP_WSL=off` ignores WSL, `CDP_WSL_HOST` names the Windows host, `CDP_WSL_NETWORKING=nat\|mirrored` skips `wslinfo`. See [docs/wsl.md](docs/wsl.md). |
+| `CDP_WSL` / `CDP_WSL_HOST` / `CDP_WSL_NETWORKING` | auto | Inside WSL 2: `CDP_WSL=off` ignores WSL (`on` forces it in a container), `CDP_WSL_HOST` names the Windows host, `CDP_WSL_NETWORKING=nat\|mirrored` skips `wslinfo`. See [docs/wsl.md](docs/wsl.md). |
 | `CDP_ENDPOINTS` | unset | Chrome only. Extra named endpoints, `name=url` comma-separated, e.g. `browser=http://127.0.0.1:9222,teams=http://127.0.0.1:9333?mode=read`. See "Named endpoints" below. |
 | `CDP_ENDPOINTS_FILE` | unset | Chrome only. Path to a JSON file defining named endpoints (same meaning as `CDP_ENDPOINTS`, merged with it). See "Named endpoints" below. |
 | `CDP_TIMEOUT_MS` | `15000` | Per-command timeout. |
@@ -931,7 +931,7 @@ An MCP server is started and stopped with its agent's session, and a session tha
 Run cdp-toolkit inside WSL 2 and it drives the browser installed on Windows with no config. In
 mirrored networking it connects to `127.0.0.1`, which WSL shares with Windows. In the default NAT
 mode it connects to the Windows host from the Linux default route. `cdp browser-list` shows the
-Windows browsers, and `cdp browser-launch --browser chrome|edge|vivaldi|firefox` starts one with
+Windows browsers, and `cdp browser-launch --browser chrome|edge|brave|vivaldi|firefox` starts one with
 its debug port and a dedicated Windows profile, then waits for the port. `cdp install` inside WSL
 writes the same Windows command as its alias. NAT mode needs one Windows port proxy, because a
 Windows browser listens on Windows loopback only. Setup, the PowerShell start commands, the proxy

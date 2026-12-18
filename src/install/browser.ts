@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { windowsLocalAppData, windowsToWslPath, type WslProbe } from "../wsl.ts";
 
-export type BrowserChoice = "arc" | "chrome" | "edge" | "firefox" | "vivaldi" | "helium";
+export type BrowserChoice = "arc" | "brave" | "chrome" | "edge" | "firefox" | "vivaldi" | "helium";
 
 export interface BrowserInfo {
   choice: BrowserChoice;
@@ -64,6 +64,12 @@ const CANDIDATE_BUILDERS: Record<BrowserChoice, () => Array<string | undefined>>
     "chromium",
   ],
   arc: () => [process.env.ARC_BIN, "/Applications/Arc.app/Contents/MacOS/Arc", "arc"],
+  brave: () => [
+    process.env.BRAVE_BIN,
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "brave-browser",
+    "brave",
+  ],
   edge: () => [
     process.env.EDGE_BIN,
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -137,6 +143,8 @@ function windowsCandidates(choice: BrowserChoice, wsl: WslProbe): string[] {
   switch (choice) {
     case "chrome":
       return within(`${pf}/Google/Chrome/Application/chrome.exe`, `${pf86}/Google/Chrome/Application/chrome.exe`, local && `${local}/Google/Chrome/Application/chrome.exe`);
+    case "brave":
+      return within(`${pf}/BraveSoftware/Brave-Browser/Application/brave.exe`, local && `${local}/BraveSoftware/Brave-Browser/Application/brave.exe`);
     case "edge":
       return within(`${pf86}/Microsoft/Edge/Application/msedge.exe`, `${pf}/Microsoft/Edge/Application/msedge.exe`);
     case "vivaldi":

@@ -199,3 +199,77 @@ describe("cdp browser-list", () => {
     expect(JSON.parse(out.lines.join("")).wsl).toBe(false);
   });
 });
+
+describe("containers on the WSL kernel", () => {
+  test("/.dockerenv or /run/.containerenv means not WSL; CDP_WSL=on forces it", () => {
+    for (const marker of ["/.dockerenv", "/run/.containerenv"]) {
+      const p = probe({ version: WSL2, mode: "nat", files: [marker] });
+      expect(isWsl(ENV, p)).toBe(false);
+      expect(loadEndpoints({}, p).default.base).toBe("http://127.0.0.1:9222");
+      expect(isWsl({ CDP_WSL: "on" }, p)).toBe(true);
+    }
+  });
+});
+
+describe("brave", () => {
+  test("WSL finds the Windows brave.exe", () => {
+    const exe = "/mnt/c/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe";
+    expect(aliasLine({ choice: "brave", port: 9222, wsl: probe({ version: WSL2, lad: LAD, files: [exe] }) })).toContain(`"${exe}"`);
+  });
+});
+
+describe("lighthouse hostname", () => {
+  test("only a non-loopback host is passed on", async () => {
+    const { cdpHostname } = await import("../src/tools/lighthouse.ts");
+    expect(cdpHostname("http://127.0.0.1:9222")).toBeUndefined();
+    expect(cdpHostname("http://localhost:9222")).toBeUndefined();
+    expect(cdpHostname("http://172.29.80.1:9222")).toBe("172.29.80.1");
+  });
+});
+
+describe("browserAnswers: readiness is an HTTP reply, not a TCP accept", () => {
+  const { createServer } = require("node:net") as typeof import("node:net");
+  async function withServer(onConn: (s: import("node:net").Socket) => void, fn: (port: number) => Promise<void>) {
+    const srv = createServer(onConn);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const port = (srv.address() as import("node:net").AddressInfo).port;
+    try {
+      await fn(port);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  }
+  const reply = (status: string, body: string) => (s: import("node:net").Socket) =>
+    s.once("data", () => s.end(`HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`));
+
+  test("a listener that accepts and closes (portproxy, no browser) is not ready", async () => {
+    const { browserAnswers } = await import("../src/install/launch.ts");
+    await withServer((s) => s.destroy(), async (port) => {
+      expect(await browserAnswers("127.0.0.1", port, false)).toBe(false);
+      expect(await browserAnswers("127.0.0.1", port, true)).toBe(false);
+    });
+  });
+  test("chromium: /json/version with a Browser field is ready; a 404 or other JSON is not", async () => {
+    const { browserAnswers } = await import("../src/install/launch.ts");
+    await withServer(reply("200 OK", '{"Browser":"Chrome/1.0"}'), async (port) => expect(await browserAnswers("127.0.0.1", port, false)).toBe(true));
+    await withServer(reply("404 Not Found", "nope"), async (port) => expect(await browserAnswers("127.0.0.1", port, false)).toBe(false));
+    await withServer(reply("200 OK", '{"ok":true}'), async (port) => expect(await browserAnswers("127.0.0.1", port, false)).toBe(false));
+  });
+  test("chromium: a reply on a socket the server keeps open is ready (real Chrome does this)", async () => {
+    const { browserAnswers } = await import("../src/install/launch.ts");
+    const body = '{\n   "Browser": "Chrome/1.0"\n}';
+    const held = (s: import("node:net").Socket) =>
+      s.once("data", () => s.write(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+    await withServer(held, async (port) => expect(await browserAnswers("127.0.0.1", port, false, 800)).toBe(true));
+  });
+  test("firefox: any HTTP reply is ready", async () => {
+    const { browserAnswers } = await import("../src/install/launch.ts");
+    await withServer(reply("404 Not Found", "nope"), async (port) => expect(await browserAnswers("127.0.0.1", port, true)).toBe(true));
+  });
+  test("nothing listening is not ready", async () => {
+    const { browserAnswers } = await import("../src/install/launch.ts");
+    let free = 0;
+    await withServer(() => {}, async (port) => void (free = port));
+    expect(await browserAnswers("127.0.0.1", free, false)).toBe(false);
+  });
+});

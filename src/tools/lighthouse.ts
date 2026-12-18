@@ -27,6 +27,18 @@ function cdpPort(): number {
   return m?.[1] ? Number(m[1]) : 9222;
 }
 
+/** The current endpoint's host when it is not loopback (WSL 2 NAT mode, a remote CDP_BASE), for
+ *  Lighthouse's --hostname; undefined keeps Lighthouse's own default exactly as before. */
+export function cdpHostname(base: string = currentEndpoint().base): string | undefined {
+  let host: string;
+  try {
+    host = new URL(base).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return undefined;
+  }
+  return host === "" || host === "localhost" || host === "127.0.0.1" || host === "::1" ? undefined : host;
+}
+
 function stamp(): string {
   return new Date(Date.now()).toISOString().replace(/[:.]/g, "-");
 }
@@ -161,6 +173,7 @@ export async function lighthouseAudit(
     "lighthouse",
     url,
     `--port=${port}`,
+    ...(cdpHostname() ? [`--hostname=${cdpHostname()}`] : []),
     "--output=json",
     `--output-path=${outPath}`,
     "--quiet",

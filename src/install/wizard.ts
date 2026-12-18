@@ -66,7 +66,7 @@ export interface InstallerIO {
 
 const DEFAULT_NAME = "cdp-toolkit";
 const HARNESSES: readonly HarnessChoice[] = ["claude", "codex", "opencode"];
-const BROWSERS: readonly BrowserChoice[] = ["arc", "chrome", "edge", "firefox", "vivaldi", "helium"];
+const BROWSERS: readonly BrowserChoice[] = ["arc", "brave", "chrome", "edge", "firefox", "vivaldi", "helium"];
 
 /* --------------------------------- pure: arg parsing --------------------------------- */
 
@@ -193,13 +193,13 @@ export function installHelpText(): string {
 browser-launch alias (with the remote-debugging port open) to your shell rc.
 
 Usage:
-  cdp install [--harness <claude|codex|opencode>] [--browser <arc|chrome|edge|firefox|vivaldi|helium>]
+  cdp install [--harness <claude|codex|opencode>] [--browser <arc|brave|chrome|edge|firefox|vivaldi|helium>]
               [--port <n>] [--name <server-name>] [--alias-name <name>]
               [--no-alias] [--yes|-y] [--help|-h]
 
 Options:
   --harness <h>     Coding harness to register the MCP server with: claude, codex, opencode.
-  --browser <b>     Browser the alias launches: arc, chrome, edge, firefox, vivaldi, helium.
+  --browser <b>     Browser the alias launches: arc, brave, chrome, edge, firefox, vivaldi, helium.
                     Inside WSL 2 it is the Windows browser (see docs/wsl.md).
   --port <n>        Remote-debugging port (1-65535). Default: 9222 (chromium-based), 9223 (firefox).
   --name <name>     MCP server name to register. Default: ${DEFAULT_NAME}.

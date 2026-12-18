@@ -18,7 +18,10 @@
  * The mode comes from `wslinfo --networking-mode` (WSL 2.0.4+, prints `nat` or `mirrored`);
  * with no wslinfo (older WSL, which predates mirrored mode) it is nat.
  *
- * KNOBS: CDP_WSL=off ignores WSL entirely; CDP_WSL_HOST=<ip> names the Windows host;
+ * CONTAINERS on Docker Desktop's WSL 2 backend share the WSL kernel string but are not the distro:
+ * /.dockerenv or /run/.containerenv means "not WSL" unless CDP_WSL=on says otherwise.
+ *
+ * KNOBS: CDP_WSL=off ignores WSL entirely (CDP_WSL=on forces it inside a container); CDP_WSL_HOST=<ip> names the Windows host;
  * CDP_WSL_NETWORKING=nat|mirrored skips the wslinfo call. None of this runs outside WSL: the
  * first check reads /proc/version, which macOS does not have, and a plain Linux kernel does
  * not say "microsoft".
@@ -69,6 +72,8 @@ export function wslKind(env: NodeJS.ProcessEnv = process.env, probe: WslProbe = 
   if (off(env)) return undefined;
   const version = probe.readFile("/proc/version");
   if (!version || !/microsoft/i.test(version)) return undefined;
+  const forced = /^(on|1|true|yes)$/i.test(env.CDP_WSL ?? "");
+  if (!forced && (probe.exists("/.dockerenv") || probe.exists("/run/.containerenv"))) return undefined;
   // WSL 2 kernels say "microsoft-standard-WSL2"; WSL 1's fake kernel says "4.4.0-19041-Microsoft".
   return /WSL2|microsoft-standard/i.test(version) ? "wsl2" : "wsl1";
 }

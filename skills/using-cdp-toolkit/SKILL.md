@@ -33,7 +33,9 @@ search_tools {}                          # grouped catalog of everything availab
 
 ## Prerequisites
 
-Chrome must be listening on the DevTools port (default `9222`, override with `CDP_BASE`):
+Chrome must be listening on the DevTools port (default `9222`, override with `CDP_BASE`, or
+the port alone with `CDP_PORT`). Inside WSL 2 the toolkit reaches the Windows browser by itself;
+`cdp browser-launch --browser edge` starts one (see docs/wsl.md):
 
 ```bash
 open -a "Google Chrome" --args --remote-debugging-port=9222   # Linux: google-chrome --remote-debugging-port=9222
