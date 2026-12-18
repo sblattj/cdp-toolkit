@@ -34,6 +34,7 @@
 import type { BrowserDriver, DriverKind } from "./driver.ts";
 import { createFirefoxDriver, createFirefoxDriverForEndpoint } from "./bidi/driver.ts";
 import { launchFirefox } from "./bidi/launch.ts";
+import { realWslProbe, wslBrowserHost, type WslProbe } from "./wsl.ts";
 
 /** Resolve the selected backend from argv (already flag-scanned) + env, defaulting to chrome.
  *  `env` is injectable ONLY so a test (and resolveBackend, which must read one consistent env)
@@ -63,7 +64,8 @@ export function stripBrowserFlag(argv: readonly string[]): string[] {
 /**
  * Normalize the three accepted spellings of a Firefox attach endpoint into the one thing the
  * transport takes, a ws URL:
- *   `9223`                          -> ws://127.0.0.1:9223/session
+ *   `9223`                          -> ws://127.0.0.1:9223/session (inside WSL 2 in NAT mode,
+ *                                      the Windows host instead: src/wsl.ts)
  *   `127.0.0.1:9223`                -> ws://127.0.0.1:9223/session
  *   `ws://host:9223/session`        -> verbatim (also wss://, also a non-default path)
  * The bare-port and host:port spellings exist because they are what the user typed into Firefox's
@@ -72,7 +74,7 @@ export function stripBrowserFlag(argv: readonly string[]): string[] {
  * way to say where the socket is. Throws with the accepted spellings on anything else, rather than
  * handing the transport a URL that will fail later as an opaque connect timeout.
  */
-export function normalizeBidiEndpoint(raw: string): string {
+export function normalizeBidiEndpoint(raw: string, wsl: WslProbe = realWslProbe, env: NodeJS.ProcessEnv = process.env): string {
   const value = raw.trim();
   if (/^wss?:\/\//i.test(value)) {
     let url: URL;
@@ -86,7 +88,10 @@ export function normalizeBidiEndpoint(raw: string): string {
     if (url.pathname === "" || url.pathname === "/") url.pathname = "/session";
     return url.toString();
   }
-  if (/^\d+$/.test(value)) return `ws://127.0.0.1:${assertPort(value, raw)}/session`;
+  if (/^\d+$/.test(value)) {
+    const host = wslBrowserHost(env, wsl) ?? "127.0.0.1";
+    return `ws://${host.includes(":") ? `[${host}]` : host}:${assertPort(value, raw)}/session`;
+  }
   const hostPort = /^([^:/]+):(\d+)$/.exec(value);
   if (hostPort) return `ws://${hostPort[1]}:${assertPort(hostPort[2]!, raw)}/session`;
   throw new Error(`invalid Firefox endpoint '${raw}': expected a port (9223), host:port, or a ws:// URL`);
@@ -111,7 +116,7 @@ export function resolveFirefoxEndpoint(argv: readonly string[], env: NodeJS.Proc
   const flagIdx = argv.indexOf("--connect");
   const raw = (flagIdx !== -1 ? argv[flagIdx + 1] : undefined) ?? env.CDP_FIREFOX_ENDPOINT;
   if (raw === undefined || raw === "") return undefined;
-  return normalizeBidiEndpoint(raw);
+  return normalizeBidiEndpoint(raw, realWslProbe, env);
 }
 
 /** Strip a `--connect <value>` pair out of argv so it never reaches tool-arg parsing, exactly as

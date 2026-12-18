@@ -9,8 +9,9 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { windowsLocalAppData, windowsToWslPath, type WslProbe } from "../wsl.ts";
 
-export type BrowserChoice = "arc" | "chrome" | "firefox" | "vivaldi" | "helium";
+export type BrowserChoice = "arc" | "chrome" | "edge" | "firefox" | "vivaldi" | "helium";
 
 export interface BrowserInfo {
   choice: BrowserChoice;
@@ -29,6 +30,13 @@ export interface AliasOptions {
   port: number;
   aliasName?: string;
   profileDir?: string;
+  /**
+   * WSL mode: cdp-toolkit runs inside WSL 2 and the browser is the WINDOWS one. Pass the probe
+   * (src/wsl.ts) the caller used to decide it is in WSL. The binary becomes the Windows .exe
+   * seen through /mnt/c, and the profile dir a Windows path under %LOCALAPPDATA%, because a
+   * Windows browser cannot keep its profile on the Linux side.
+   */
+  wsl?: WslProbe;
 }
 
 export interface RcAppendResult {
@@ -56,6 +64,12 @@ const CANDIDATE_BUILDERS: Record<BrowserChoice, () => Array<string | undefined>>
     "chromium",
   ],
   arc: () => [process.env.ARC_BIN, "/Applications/Arc.app/Contents/MacOS/Arc", "arc"],
+  edge: () => [
+    process.env.EDGE_BIN,
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+  ],
   vivaldi: () => [
     process.env.VIVALDI_BIN,
     "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
@@ -109,14 +123,50 @@ function resolveCandidate(candidates: Array<string | undefined>): { binary: stri
   return { binary: lastDefined, found: false };
 }
 
-export function detectBrowser(choice: BrowserChoice): BrowserInfo {
+/**
+ * Windows-side candidates, as /mnt paths, for WSL mode. Chrome, Edge, Vivaldi and Firefox are
+ * their installers' default locations (per-machine under Program Files, per-user under
+ * %LOCALAPPDATA%). Arc and Helium are UNVERIFIED guesses: set ARC_BIN / HELIUM_BIN if they miss.
+ */
+function windowsCandidates(choice: BrowserChoice, wsl: WslProbe): string[] {
+  const pf = "/mnt/c/Program Files";
+  const pf86 = "/mnt/c/Program Files (x86)";
+  const lad = windowsLocalAppData(wsl);
+  const local = lad ? windowsToWslPath(lad) : undefined;
+  const within = (...paths: Array<string | undefined>) => paths.filter((p): p is string => !!p);
+  switch (choice) {
+    case "chrome":
+      return within(`${pf}/Google/Chrome/Application/chrome.exe`, `${pf86}/Google/Chrome/Application/chrome.exe`, local && `${local}/Google/Chrome/Application/chrome.exe`);
+    case "edge":
+      return within(`${pf86}/Microsoft/Edge/Application/msedge.exe`, `${pf}/Microsoft/Edge/Application/msedge.exe`);
+    case "vivaldi":
+      return within(local && `${local}/Vivaldi/Application/vivaldi.exe`, `${pf}/Vivaldi/Application/vivaldi.exe`);
+    case "firefox":
+      return within(`${pf}/Mozilla Firefox/firefox.exe`, `${pf86}/Mozilla Firefox/firefox.exe`);
+    case "arc":
+      return within(local && `${local}/Microsoft/WindowsApps/Arc.exe`);
+    case "helium":
+      return within(local && `${local}/imput/Helium/Application/chrome.exe`);
+  }
+}
+
+export function detectBrowser(choice: BrowserChoice, wsl?: WslProbe): BrowserInfo {
+  if (wsl) {
+    const override = process.env[`${choice.toUpperCase()}_BIN`];
+    const candidates = [...(override ? [override] : []), ...windowsCandidates(choice, wsl)];
+    const hit = candidates.find((c) => wsl.exists(c));
+    return { choice, binary: hit ?? candidates[0] ?? `${choice}.exe`, found: hit !== undefined };
+  }
   const { binary, found } = resolveCandidate(CANDIDATE_BUILDERS[choice]());
   return { choice, binary, found };
 }
 
 /* ------------------------------- alias generation ------------------------------- */
 
-function defaultProfileDir(choice: BrowserChoice): string {
+function defaultProfileDir(choice: BrowserChoice, wsl?: WslProbe): string {
+  // WSL mode: a Windows path the Windows browser can own. %LOCALAPPDATA% is read once here
+  // (cmd.exe does not run when the alias does), with C:\ as the fallback when cmd.exe is absent.
+  if (wsl) return `${windowsLocalAppData(wsl) ?? "C:"}\\cdp-toolkit\\${choice}-profile`;
   // Literal $HOME (not resolved via os.homedir()) so it survives into the alias's stored text and
   // expands fresh every time the alias runs — see the two-phase alias substitution note below.
   return `$HOME/.cdp-toolkit/${choice}-profile`;
@@ -138,7 +188,7 @@ export function defaultAliasName(choice: BrowserChoice): string {
  * recover a dropped BiDi connection, and that recovery cannot fire without it.
  */
 export function browserLaunchArgs(o: AliasOptions): string[] {
-  const profileDir = o.profileDir ?? defaultProfileDir(o.choice);
+  const profileDir = o.profileDir ?? defaultProfileDir(o.choice, o.wsl);
   if (o.choice === "firefox") {
     return ["--remote-debugging-port", String(o.port), "--marionette", "--no-remote", "--profile", profileDir];
   }
@@ -151,6 +201,18 @@ function shellQuoteIfSpaced(token: string): string {
 }
 
 /**
+ * WSL mode's flags carry Windows paths, whose backslashes the shell would eat unquoted. Inside
+ * double quotes bash keeps `\U`, `\A` and the like as written, so `--flag=C:\x` becomes
+ * `--flag="C:\x"` (and a bare path argument just `"C:\x"`).
+ */
+function shellQuoteWindowsArg(token: string): string {
+  if (!/[\\\s]/.test(token)) return token;
+  const eq = token.indexOf("=");
+  if (token.startsWith("--") && eq !== -1) return `${token.slice(0, eq + 1)}"${token.slice(eq + 1)}"`;
+  return `"${token}"`;
+}
+
+/**
  * A single `alias name='<binary> <flags>'` line. The whole value is wrapped in single quotes (so
  * it is stored literally, unexpanded, when the alias is DEFINED); the binary is additionally
  * double-quoted when it contains a space (the macOS "Google Chrome.app" / future spaced paths),
@@ -160,9 +222,11 @@ function shellQuoteIfSpaced(token: string): string {
  */
 export function aliasLine(o: AliasOptions): string {
   const name = o.aliasName ?? defaultAliasName(o.choice);
-  const { binary } = detectBrowser(o.choice);
-  const parts = [shellQuoteIfSpaced(binary), ...browserLaunchArgs(o)];
-  return `alias ${name}='${parts.join(" ")}'`;
+  const { binary } = detectBrowser(o.choice, o.wsl);
+  const flags = browserLaunchArgs(o).map((a) => (o.wsl ? shellQuoteWindowsArg(a) : a));
+  const parts = [o.wsl ? `"${binary}"` : shellQuoteIfSpaced(binary), ...flags];
+  // A ' in the value (a Windows user named O'Brien) would end the single-quoted alias early.
+  return `alias ${name}='${parts.join(" ").replace(/'/g, "'\\''")}'`;
 }
 
 /* ------------------------------- shell rc detection ------------------------------- */

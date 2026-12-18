@@ -2,7 +2,7 @@
  * Named CDP endpoints (issue #15): one process, several DevTools ports.
  *
  * A LEAF MODULE ON PURPOSE. client.ts, leases.ts and origins.ts all import it,
- * so it imports nothing from this package, only node builtins.
+ * so it imports nothing from this package but ./wsl.ts, itself a builtins-only leaf.
  *
  * CONFIG SOURCES, all optional:
  *   CDP_BASE             the single-endpoint shorthand. It is the endpoint named
@@ -37,6 +37,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync, statSync } from "node:fs";
+import { realWslProbe, wslBrowserHost, type WslProbe } from "./wsl.ts";
 
 export interface Endpoint {
   name: string;
@@ -184,7 +185,7 @@ function parseFile(path: string): { endpoints: Endpoint[]; defaultName?: string 
  * Parse the endpoint config out of `env`. Pure apart from reading
  * CDP_ENDPOINTS_FILE; no caching (see the memoized accessors below).
  */
-export function loadEndpoints(env: NodeJS.ProcessEnv = process.env): EndpointConfig {
+export function loadEndpoints(env: NodeJS.ProcessEnv = process.env, wsl: WslProbe = realWslProbe): EndpointConfig {
   const fromEnv = env.CDP_ENDPOINTS !== undefined ? parseEnvString(env.CDP_ENDPOINTS) : [];
   const file = env.CDP_ENDPOINTS_FILE ? parseFile(env.CDP_ENDPOINTS_FILE) : { endpoints: [] as Endpoint[], defaultName: undefined };
 
@@ -221,7 +222,7 @@ export function loadEndpoints(env: NodeJS.ProcessEnv = process.env): EndpointCon
         `CDP_ENDPOINTS_FILE names default endpoint '${file.defaultName}', which is not defined (known: ${[...merged.keys()].join(", ") || "none"})`,
       );
     }
-    merged.set("default", { name: "default", base: DEFAULT_CDP_BASE, readOnly: false });
+    merged.set("default", { name: "default", base: synthesizedDefaultBase(env, wsl), readOnly: false });
   }
 
   // The default endpoint first, then config order: listing order and the lease
@@ -230,6 +231,26 @@ export function loadEndpoints(env: NodeJS.ProcessEnv = process.env): EndpointCon
   const byName = new Map<string, Endpoint>([[def.name, def]]);
   for (const [name, ep] of merged) if (name !== def.name) byName.set(name, ep);
   return { default: def, byName };
+}
+
+/**
+ * The default endpoint when nothing names one: DEFAULT_CDP_BASE, byte for byte, unless
+ * CDP_PORT moves the port or cdp-toolkit runs inside WSL 2 in NAT mode, where the Windows-side
+ * browser answers on the Windows host instead of loopback (src/wsl.ts, docs/wsl.md).
+ */
+function synthesizedDefaultBase(env: NodeJS.ProcessEnv, wsl: WslProbe): string {
+  let port = "9222";
+  if (env.CDP_PORT !== undefined && env.CDP_PORT !== "") {
+    const n = Number(env.CDP_PORT);
+    if (!/^\d+$/.test(env.CDP_PORT) || n < 1 || n > 65535) {
+      throw new EndpointConfigError(`CDP_PORT must be an integer 1-65535 (got '${env.CDP_PORT}')`);
+    }
+    port = String(n);
+  }
+  const host = wslBrowserHost(env, wsl);
+  if (host === undefined && port === "9222") return DEFAULT_CDP_BASE;
+  const h = host ?? "127.0.0.1";
+  return `http://${h.includes(":") ? `[${h}]` : h}:${port}`;
 }
 
 /* ------------------------------ memoized accessors ------------------------------ */
@@ -253,7 +274,16 @@ function signature(env: NodeJS.ProcessEnv): string {
       file = null;
     }
   }
-  return JSON.stringify([env.CDP_BASE ?? null, env.CDP_ENDPOINTS ?? null, env.CDP_ENDPOINTS_FILE ?? null, file]);
+  return JSON.stringify([
+    env.CDP_BASE ?? null,
+    env.CDP_ENDPOINTS ?? null,
+    env.CDP_ENDPOINTS_FILE ?? null,
+    file,
+    env.CDP_PORT ?? null,
+    env.CDP_WSL ?? null,
+    env.CDP_WSL_HOST ?? null,
+    env.CDP_WSL_NETWORKING ?? null,
+  ]);
 }
 
 /** The process config, re-parsed whenever the three env vars or the endpoints file change. Errors are never cached. */

@@ -28,6 +28,7 @@ import {
   type BrowserChoice,
   type RcAppendResult,
 } from "./browser.ts";
+import { isWsl, realWslProbe, wslNetworkingMode, type WslProbe } from "../wsl.ts";
 import {
   installMcpServer,
   type HarnessChoice,
@@ -59,11 +60,13 @@ export interface InstallerIO {
   stdout?: (s: string) => void;
   /** stderr sink. Defaults to process.stderr.write. */
   stderr?: (s: string) => void;
+  /** WSL probe (src/wsl.ts). Test seam; defaults to the real one, which is inert off WSL. */
+  wslProbe?: WslProbe;
 }
 
 const DEFAULT_NAME = "cdp-toolkit";
 const HARNESSES: readonly HarnessChoice[] = ["claude", "codex", "opencode"];
-const BROWSERS: readonly BrowserChoice[] = ["arc", "chrome", "firefox", "vivaldi", "helium"];
+const BROWSERS: readonly BrowserChoice[] = ["arc", "chrome", "edge", "firefox", "vivaldi", "helium"];
 
 /* --------------------------------- pure: arg parsing --------------------------------- */
 
@@ -170,11 +173,16 @@ export function parseInstallArgs(argv: string[]): InstallArgs {
  * ALIAS (which .app it launches), not in the server env. Firefox is the odd one out: it is driven
  * over WebDriver BiDi, selected by CDP_BROWSER=firefox with the port in CDP_FIREFOX_ENDPOINT.
  */
-export function composeServerConfig(browser: BrowserChoice, port: number): McpServerConfig {
+export function composeServerConfig(browser: BrowserChoice, port: number, opts: { wsl?: WslProbe } = {}): McpServerConfig {
+  // Inside WSL the Windows host's address can change every boot (NAT mode), so the config names
+  // only the port and the server resolves the host itself each start (src/wsl.ts). A pinned
+  // CDP_BASE would win verbatim and point at Linux loopback, where no Windows browser listens.
   const env: Record<string, string> =
     browser === "firefox"
       ? { CDP_BROWSER: "firefox", CDP_FIREFOX_ENDPOINT: String(port) }
-      : { CDP_BASE: `http://127.0.0.1:${port}` };
+      : opts.wsl
+        ? { CDP_PORT: String(port) }
+        : { CDP_BASE: `http://127.0.0.1:${port}` };
   return { command: "npx", args: ["-y", "cdp-toolkit"], env };
 }
 
@@ -185,14 +193,15 @@ export function installHelpText(): string {
 browser-launch alias (with the remote-debugging port open) to your shell rc.
 
 Usage:
-  cdp install [--harness <claude|codex|opencode>] [--browser <arc|chrome|firefox|vivaldi|helium>]
+  cdp install [--harness <claude|codex|opencode>] [--browser <arc|chrome|edge|firefox|vivaldi|helium>]
               [--port <n>] [--name <server-name>] [--alias-name <name>]
               [--no-alias] [--yes|-y] [--help|-h]
 
 Options:
   --harness <h>     Coding harness to register the MCP server with: claude, codex, opencode.
-  --browser <b>     Browser the alias launches: arc, chrome, firefox, vivaldi, helium.
-  --port <n>        Remote-debugging port (1-65535). Default: 9222 (chrome/arc/vivaldi/helium), 9223 (firefox).
+  --browser <b>     Browser the alias launches: arc, chrome, edge, firefox, vivaldi, helium.
+                    Inside WSL 2 it is the Windows browser (see docs/wsl.md).
+  --port <n>        Remote-debugging port (1-65535). Default: 9222 (chromium-based), 9223 (firefox).
   --name <name>     MCP server name to register. Default: ${DEFAULT_NAME}.
   --alias-name <n>  Shell alias name. Default: cdp-<browser> (e.g. cdp-firefox).
   --no-alias        Register the MCP server only; skip writing the shell alias.
@@ -314,7 +323,9 @@ export async function runInstaller(argv: string[], io: InstallerIO = {}): Promis
   const writeAlias = args.alias !== false;
   const rcPath = io.rcPath ?? detectShellRc();
   const resolvedAliasName = args.aliasName ?? defaultAliasName(browser);
-  const line = aliasLine({ choice: browser, port, aliasName: args.aliasName });
+  const probe = io.wslProbe ?? realWslProbe;
+  const wsl = isWsl(process.env, probe) ? probe : undefined;
+  const line = aliasLine({ choice: browser, port, aliasName: args.aliasName, wsl });
 
   // 3. confirm the plan (interactive only; --yes or a fully-specified pipe run proceeds).
   if (!args.yes && isTTY) {
@@ -338,7 +349,7 @@ export async function runInstaller(argv: string[], io: InstallerIO = {}): Promis
   // 4. register the MCP server.
   let harnessResult: InstallResult;
   try {
-    harnessResult = await installMcpServer(harness, name, composeServerConfig(browser, port), {
+    harnessResult = await installMcpServer(harness, name, composeServerConfig(browser, port, { wsl }), {
       configPath: io.configPath,
       homeDir: io.homeDir,
     });
@@ -353,7 +364,7 @@ export async function runInstaller(argv: string[], io: InstallerIO = {}): Promis
   let browserFound = true;
   if (writeAlias) {
     rcResult = await appendAliasToRc(rcPath, line);
-    browserFound = detectBrowser(browser).found;
+    browserFound = detectBrowser(browser, wsl).found;
     if (!browserFound) {
       writeErr(
         `\nWarning: could not find the ${browser} binary at its expected location. The alias was ` +
@@ -404,6 +415,17 @@ export async function runInstaller(argv: string[], io: InstallerIO = {}): Promis
     }
   } else {
     summary.push(`  1. Restart / reconnect ${harness} so it picks up the "${name}" MCP server.`);
+  }
+  if (wsl) {
+    const mode = wslNetworkingMode(process.env, wsl);
+    summary.push(
+      "",
+      `WSL note: the alias starts the Windows ${browser}; networking mode is ${mode}.`,
+      mode === "mirrored"
+        ? "  Mirrored mode shares loopback with Windows, so nothing else is needed."
+        : "  NAT mode: Windows only answers on its own loopback, so add the portproxy in docs/wsl.md\n" +
+          "  (or switch WSL to networkingMode=mirrored in %UserProfile%\\.wslconfig).",
+    );
   }
   summary.push("");
 

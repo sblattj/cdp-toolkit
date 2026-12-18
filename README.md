@@ -237,6 +237,8 @@ await TOOLS.navigate_page({ target: "index:0", url: "https://example.com" });
 | Env var | Default | Purpose |
 |---|---|---|
 | `CDP_BASE` | `http://127.0.0.1:9222` | DevTools HTTP origin (drives discovery + the lighthouse `--port`). The endpoint named `default` when named endpoints are configured. |
+| `CDP_PORT` | `9222` | Port of the default endpoint when `CDP_BASE` is unset; the host stays `127.0.0.1`, or the Windows host inside WSL 2. See "WSL 2" below. |
+| `CDP_WSL` / `CDP_WSL_HOST` / `CDP_WSL_NETWORKING` | auto | Inside WSL 2: `CDP_WSL=off` ignores WSL, `CDP_WSL_HOST` names the Windows host, `CDP_WSL_NETWORKING=nat\|mirrored` skips `wslinfo`. See [docs/wsl.md](docs/wsl.md). |
 | `CDP_ENDPOINTS` | unset | Chrome only. Extra named endpoints, `name=url` comma-separated, e.g. `browser=http://127.0.0.1:9222,teams=http://127.0.0.1:9333?mode=read`. See "Named endpoints" below. |
 | `CDP_ENDPOINTS_FILE` | unset | Chrome only. Path to a JSON file defining named endpoints (same meaning as `CDP_ENDPOINTS`, merged with it). See "Named endpoints" below. |
 | `CDP_TIMEOUT_MS` | `15000` | Per-command timeout. |
@@ -923,6 +925,17 @@ An MCP server is started and stopped with its agent's session, and a session tha
 - **Popups are the opener's.** A tab opened BY one of this server's tabs (`window.open`, a `target=_blank` link, a web app that moves itself to a new tab and closes the old one) is this server's too: it gets an `agent` origin record with the opener's label, closes on exit and counts toward the cap. A popup of a `focus:true` tab is kept on exit, like its opener. A popup of a tab this server does not hold (the person's, another server's) is left alone. Chrome only: the server holds one browser socket per endpoint and reads `openerId` from `Target.targetCreated`, because Chrome drops `openerId` from the target list once the opener closes and `/json/list` never shows it. A popup cannot be refused, so popups can take a server past the cap; the next `new_page` is then refused. Chrome hidden targets (`CDP_HIDDEN_TABS=always`) open no popups at all (measured on Chrome 158), so there this applies to `focus:true` tabs.
 - **The cap.** `CDP_MAX_AGENT_TABS` (default 20, `0` = none) bounds how many background agent tabs one server holds. At the cap `new_page` refuses with `agent-tab cap reached ... (CDP_MAX_AGENT_TABS=N)` and the open ids, oldest first; it does not close the oldest for you, because an agent may still be driving it. Tabs closed behind the server's back (by the person, by the browser) are dropped from the count before it refuses. `focus:true` tabs do not count. Under `CDP_HIDDEN_TABS=always` both caps apply and the smaller wins.
 - **Scope.** MCP server only: the CLI records nothing, because its tab has to outlive the command that opened it. `CDP_CLOSE_ON_EXIT=0` turns closing off (the cap stays). Both backends. `bun run close-on-exit:smoke` (with `CDP_BASE` pointing at a throwaway Chrome, never `:9222`) proves every exit path live.
+
+## WSL 2: driving the Windows browser from Linux
+
+Run cdp-toolkit inside WSL 2 and it drives the browser installed on Windows with no config. In
+mirrored networking it connects to `127.0.0.1`, which WSL shares with Windows. In the default NAT
+mode it connects to the Windows host from the Linux default route. `cdp browser-list` shows the
+Windows browsers, and `cdp browser-launch --browser chrome|edge|vivaldi|firefox` starts one with
+its debug port and a dedicated Windows profile, then waits for the port. `cdp install` inside WSL
+writes the same Windows command as its alias. NAT mode needs one Windows port proxy, because a
+Windows browser listens on Windows loopback only. Setup, the PowerShell start commands, the proxy
+and what is verified: [docs/wsl.md](docs/wsl.md). Nothing changes on macOS or plain Linux.
 
 ## Named endpoints: several browsers or apps from one server
 

@@ -270,6 +270,12 @@ async function main(): Promise<number> {
   if (rawArgv[0] === "install") {
     return await runInstaller(rawArgv.slice(1));
   }
+  // `browser-launch` / `browser-list`: the launch helper as a command (src/install/launch.ts),
+  // WSL-aware. CLI-only like install: it starts a process, which no MCP tool should do.
+  if (rawArgv[0] === "browser-launch" || rawArgv[0] === "browser-list") {
+    const { runBrowserLaunch, runBrowserList } = await import("./install/launch.ts");
+    return rawArgv[0] === "browser-list" ? await runBrowserList(rawArgv.slice(1)) : await runBrowserLaunch(rawArgv.slice(1));
+  }
   // `agent-grid` is CLI-only for the same reason (#26): a per-machine opt-in switch, not a tool.
   // Imported lazily so ordinary tool calls never load the overlay code.
   if (rawArgv[0] === "agent-grid") {

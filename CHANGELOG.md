@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- **cdp-toolkit inside WSL 2 drives the browser installed on Windows.** It sees WSL from `/proc/version` and asks `wslinfo --networking-mode` for the networking mode. In mirrored mode the default endpoint stays `http://127.0.0.1:9222`, because WSL shares loopback with Windows. In NAT mode it becomes the Windows host from the Linux default route, e.g. `http://172.29.80.1:9222`. A Firefox attach given as a bare port resolves the same way. `CDP_BASE` still wins verbatim, and macOS and plain Linux are unchanged. New knobs: `CDP_PORT` (the default endpoint's port, any OS), `CDP_WSL=off`, `CDP_WSL_HOST` and `CDP_WSL_NETWORKING`.
+- **`cdp browser-list` and `cdp browser-launch`: the launch helper as a command.** `browser-launch --browser <arc|chrome|edge|firefox|vivaldi|helium> [--port N] [--json]` starts the browser detached with its debug port and a dedicated profile, waits until the port answers, and prints the endpoint. Exit 0 means the port answers (also when it already did), 1 a usage error, 2 no binary found, and 3 the port did not answer in time. Inside WSL both commands use the Windows `.exe` through `/mnt/c` and a profile under `%LOCALAPPDATA%\cdp-toolkit`. `cdp install` inside WSL writes that Windows command as its alias and registers `CDP_PORT` instead of a pinned `CDP_BASE`. Edge is now a browser choice everywhere. Setup and the NAT-mode port proxy: `docs/wsl.md`.
+
 ## [3.16.0] - 2026-12-16
 
 ### Added
