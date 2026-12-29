@@ -8,14 +8,16 @@
  *   - `HeapProfiler.takeHeapSnapshot` streams the snapshot back as a sequence
  *     of `HeapProfiler.addHeapSnapshotChunk` events. The command's own result
  *     does NOT carry the data; it resolves only after the final chunk has been
- *     emitted. So we subscribe to the chunk event first, accumulate every
- *     chunk's string, then `await` the command; once it resolves we have the
- *     complete snapshot and join the chunks into one JSON document.
+ *     emitted. So we subscribe to the chunk event first, append every chunk to
+ *     the file as it arrives (streamFile.ts), then `await` the command; once it
+ *     resolves the file holds the complete snapshot. The whole snapshot is never
+ *     in memory.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { withPage } from "../client.ts";
+import { openPage } from "../client.ts";
+import { StreamFile } from "./streamFile.ts";
 import type { TargetSelector } from "../types.ts";
 
 const ARTIFACT_DIR = process.env.CDP_ARTIFACT_DIR ?? "/tmp/cdp-toolkit";
@@ -30,7 +32,7 @@ export interface TakeHeapsnapshotArgs {
 export interface TakeHeapsnapshotResult {
   path: string;
   bytes: number;
-  /** Number of `addHeapSnapshotChunk` events accumulated. */
+  /** Number of `addHeapSnapshotChunk` events written. */
   chunks: number;
   target: { id: string; url: string; title: string };
 }
@@ -49,14 +51,28 @@ function stamp(targetId: string): string {
 export async function takeHeapsnapshot(
   args: TakeHeapsnapshotArgs = {},
 ): Promise<TakeHeapsnapshotResult> {
-  return withPage(args.target, async (conn, target) => {
+  // Its own socket, not the shared one: a snapshot can be hundreds of MB, and on a shared socket
+  // every other call's reply would wait behind it.
+  const { conn, target } = await openPage(args.target);
+  let file: StreamFile | undefined;
+  try {
     await conn.send("HeapProfiler.enable");
 
+    await mkdir(ARTIFACT_DIR, { recursive: true });
+    const path = args.savePath
+      ? args.savePath.startsWith("/")
+        ? args.savePath
+        : join(ARTIFACT_DIR, args.savePath)
+      : join(ARTIFACT_DIR, `take_heapsnapshot-${stamp(target.id)}.heapsnapshot`);
+    const out = (file = new StreamFile(path));
+
     // Subscribe BEFORE issuing the command so we don't miss early chunks.
-    const parts: string[] = [];
+    let chunks = 0;
     const off = conn.on("HeapProfiler.addHeapSnapshotChunk", (params) => {
       const chunk = (params as { chunk?: unknown }).chunk;
-      if (typeof chunk === "string") parts.push(chunk);
+      if (typeof chunk !== "string") return;
+      chunks += 1;
+      out.append(chunk);
     });
 
     try {
@@ -71,35 +87,26 @@ export async function takeHeapsnapshot(
       off();
     }
 
-    const snapshot = parts.join("");
-    if (snapshot.length === 0) {
-      throw new Error("HeapProfiler.takeHeapSnapshot produced no chunks");
-    }
-
-    await mkdir(ARTIFACT_DIR, { recursive: true });
-    const path = args.savePath
-      ? args.savePath.startsWith("/")
-        ? args.savePath
-        : join(ARTIFACT_DIR, args.savePath)
-      : join(ARTIFACT_DIR, `take_heapsnapshot-${stamp(target.id)}.heapsnapshot`);
-
-    await writeFile(path, snapshot, "utf8");
-    const bytes = Buffer.byteLength(snapshot, "utf8");
+    if (out.empty) throw new Error("HeapProfiler.takeHeapSnapshot produced no chunks");
+    const bytes = out.finish();
 
     return {
       path,
       bytes,
-      chunks: parts.length,
+      chunks,
       target: { id: target.id, url: target.url, title: target.title },
     };
-  });
+  } finally {
+    conn.close();
+    file?.discard();
+  }
 }
 
 /* ----------------------------------------------------------------------------
  * CDP methods/domains used:
  *   - HeapProfiler.enable
  *   - HeapProfiler.takeHeapSnapshot           (command; resolves after last chunk)
- *   - HeapProfiler.addHeapSnapshotChunk        (event; accumulated into the file)
+ *   - HeapProfiler.addHeapSnapshotChunk        (event; appended to the file)
  *
  * Parity gaps vs chrome-devtools-mcp `take_heapsnapshot`:
  *   - reportProgress is forced false; no incremental progress callbacks surfaced.

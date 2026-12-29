@@ -24,7 +24,7 @@
  *     best-effort in-process pair: start opens a persistent page connection,
  *     parks it in a module-level registry keyed by targetId, and writes a state
  *     file recording which target is being traced. stop looks up the live
- *     connection in the registry, ends the trace, drains data, writes JSON.
+ *     connection in the registry, ends the trace, writes the JSON as it arrives.
  *     This works when start and stop run in the SAME process (e.g. the MCP
  *     dispatcher staying resident, or a single CLI invocation that does both).
  *     If stop runs in a DIFFERENT process than start, the connection is gone and
@@ -38,8 +38,9 @@ import type { Target, TargetSelector } from "../types.ts";
 import type { PageConnection } from "../client.ts";
 import { CdpError, openPage } from "../client.ts";
 import { assertUrlOpensIn } from "../cdp/hiddenTabs.ts";
-import { mkdir, readFile, writeFile, stat, unlink } from "node:fs/promises";
+import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { StreamFile } from "./streamFile.ts";
 
 const ARTIFACT_DIR = process.env.CDP_ARTIFACT_DIR ?? "/tmp/cdp-toolkit";
 const STATE_DIR = process.env.CDP_STATE_DIR ?? "/tmp/cdp-toolkit";
@@ -78,7 +79,7 @@ interface TraceEvent {
 interface LiveTrace {
   conn: PageConnection;
   target: Target;
-  events: TraceEvent[];
+  sink: TraceSink;
   startedAt: number;
 }
 
@@ -108,11 +109,55 @@ function stateFilePath(): string {
   return join(STATE_DIR, "trace-state.json");
 }
 
-/** Subscribe to Tracing.dataCollected and buffer every event into `sink`. */
-function bufferTraceData(conn: PageConnection, sink: TraceEvent[]): () => void {
+/**
+ * Takes a trace's events as they arrive: each goes to the file and into the running metrics, and
+ * none is kept. The file is the same DevTools-loadable JSON as before: the wrapped
+ * { traceEvents: [...] } form, so it also opens in the Performance panel.
+ *
+ * Chrome sends the events after Tracing.end, so the partial file only exists while a trace is being
+ * collected, not for as long as it records.
+ */
+class TraceSink {
+  private readonly metrics = new TraceAccumulator();
+  private readonly path: string;
+  private readonly file: StreamFile;
+
+  constructor(targetId: string) {
+    this.path = join(ARTIFACT_DIR, `trace-${shortId(targetId)}-${stamp()}.json`);
+    this.file = new StreamFile(this.path);
+  }
+
+  add(events: TraceEvent[]): void {
+    try {
+      let text = "";
+      for (const e of events) {
+        text += (this.metrics.eventCount === 0 ? '{"traceEvents":[' : ",") + JSON.stringify(e);
+        this.metrics.add(e);
+      }
+      this.file.append(text);
+    } catch (err) {
+      // Runs in the socket's message handler, where a throw reaches nobody: finish() reports it.
+      this.file.fail(err);
+    }
+  }
+
+  finish(): { path: string; bytes: number; events: number; metrics: TraceMetrics } {
+    if (this.metrics.eventCount === 0) this.file.append('{"traceEvents":[');
+    this.file.append('],"metadata":{"source":"cdp-toolkit"}}');
+    const bytes = this.file.finish();
+    return { path: this.path, bytes, events: this.metrics.eventCount, metrics: this.metrics.result() };
+  }
+
+  discard(): void {
+    this.file.discard();
+  }
+}
+
+/** Subscribe to Tracing.dataCollected and hand every batch to `sink`. */
+function collectTraceData(conn: PageConnection, sink: TraceSink): () => void {
   return conn.on("Tracing.dataCollected", (params: Record<string, unknown>) => {
     const value = (params as { value?: TraceEvent[] }).value;
-    if (Array.isArray(value)) sink.push(...value);
+    if (Array.isArray(value)) sink.add(value);
   });
 }
 
@@ -125,26 +170,14 @@ async function beginTrace(conn: PageConnection, categories: string[]): Promise<v
 }
 
 /**
- * End a trace, drain all buffered Tracing.dataCollected, and resolve once
- * Tracing.tracingComplete fires (or the timeout elapses). Returns the events.
+ * End a trace and resolve once Tracing.tracingComplete fires, by which time every
+ * Tracing.dataCollected has reached the sink (or reject when the timeout elapses).
  */
-async function endTrace(conn: PageConnection, sink: TraceEvent[], timeoutMs = 30_000): Promise<TraceEvent[]> {
+async function endTrace(conn: PageConnection, timeoutMs = 30_000): Promise<void> {
+  await mkdir(ARTIFACT_DIR, { recursive: true });
   const complete = conn.waitFor("Tracing.tracingComplete", undefined, timeoutMs);
   await conn.send("Tracing.end");
   await complete;
-  return sink;
-}
-
-/** Write a trace event array to ARTIFACT_DIR as a DevTools-loadable JSON file. */
-async function writeTrace(events: TraceEvent[], targetId: string): Promise<{ path: string; bytes: number }> {
-  await mkdir(ARTIFACT_DIR, { recursive: true });
-  const path = join(ARTIFACT_DIR, `trace-${shortId(targetId)}-${stamp()}.json`);
-  // DevTools accepts either a bare array or { traceEvents: [...] }; use the wrapped
-  // form so the file is also openable in the Performance panel.
-  const body = JSON.stringify({ traceEvents: events, metadata: { source: "cdp-toolkit" } });
-  await writeFile(path, body, "utf8");
-  const { size } = await stat(path);
-  return { path, bytes: size };
 }
 
 /* ------------------------------------------------------------------ */
@@ -172,8 +205,8 @@ export async function performanceStartTrace(
     throw new CdpError(`a trace is already in progress for target ${shortId(target.id)}; call performanceStopTrace first`);
   }
 
-  const events: TraceEvent[] = [];
-  bufferTraceData(conn, events);
+  const sink = new TraceSink(target.id);
+  collectTraceData(conn, sink);
   try {
     await beginTrace(conn, categories);
   } catch (err) {
@@ -181,7 +214,7 @@ export async function performanceStartTrace(
     throw err;
   }
 
-  liveTraces.set(target.id, { conn, target, events, startedAt: Date.now() });
+  liveTraces.set(target.id, { conn, target, sink, startedAt: Date.now() });
 
   await mkdir(STATE_DIR, { recursive: true });
   const state: TraceStateFile = {
@@ -236,18 +269,16 @@ export async function performanceStopTrace(
     );
   }
 
-  const { conn, target, events } = entry;
+  const { conn, target, sink } = entry;
   try {
-    await endTrace(conn, events);
+    await endTrace(conn);
+    return sink.finish();
   } finally {
     conn.close();
+    sink.discard();
     liveTraces.delete(target.id);
     await unlink(stateFilePath()).catch(() => {});
   }
-
-  const written = await writeTrace(events, target.id);
-  const metrics = analyzeEvents(events);
-  return { ...written, events: events.length, metrics };
 }
 
 /* ------------------------------------------------------------------ */
@@ -276,8 +307,8 @@ export async function performanceTrace(
   const durationMs = args.durationMs ?? 3_000;
   const categories = args.categories?.length ? args.categories : DEFAULT_CATEGORIES;
   const { conn, target } = await openPage(args.target);
-  const events: TraceEvent[] = [];
-  bufferTraceData(conn, events);
+  const sink = new TraceSink(target.id);
+  collectTraceData(conn, sink);
 
   try {
     if (args.navigateTo) assertUrlOpensIn(target, args.navigateTo);
@@ -295,14 +326,12 @@ export async function performanceTrace(
     }
 
     await new Promise((r) => setTimeout(r, durationMs));
-    await endTrace(conn, events);
+    await endTrace(conn);
+    return { ...sink.finish(), target: { id: target.id, url: target.url } };
   } finally {
     conn.close();
+    sink.discard();
   }
-
-  const written = await writeTrace(events, target.id);
-  const metrics = analyzeEvents(events);
-  return { ...written, events: events.length, metrics, target: { id: target.id, url: target.url } };
 }
 
 /* ------------------------------------------------------------------ */
@@ -335,54 +364,56 @@ export interface TraceMetrics {
 }
 
 /**
- * Parse a raw Chrome trace event array into headline metrics. Pure function so
- * both the live tools and `performanceAnalyzeInsight` share one code path.
+ * Headline metrics of a raw Chrome trace, one event at a time and in any order, so a live trace is
+ * measured while it is written to disk. The live tools and `performanceAnalyzeInsight` share it.
  */
-export function analyzeEvents(events: TraceEvent[]): TraceMetrics {
-  let navigationStartUs: number | undefined;
-  let fcpUs: number | undefined;
-  let lcpUs: number | undefined;
-  let dclUs: number | undefined;
-  let loadUs: number | undefined;
-  let cls = 0;
-  let layoutShifts = 0;
-  let longTasks = 0;
-  let longTasksTotalMs = 0;
-  let totalBlockingTimeMs = 0;
+class TraceAccumulator {
+  eventCount = 0;
+  private navigationStartUs: number | undefined;
+  private fcpUs: number | undefined;
+  private lcpUs: number | undefined;
+  private dclUs: number | undefined;
+  private loadUs: number | undefined;
+  private cls = 0;
+  private layoutShifts = 0;
+  private longTasks = 0;
+  private longTasksTotalMs = 0;
+  private totalBlockingTimeMs = 0;
 
-  for (const e of events) {
+  add(e: TraceEvent): void {
+    this.eventCount += 1;
     const name = e.name;
-    if (!name) continue;
+    if (!name) return;
 
     // navigationStart: prefer the earliest marker we see.
     if (name === "navigationStart") {
-      if (typeof e.ts === "number" && (navigationStartUs === undefined || e.ts < navigationStartUs)) {
-        navigationStartUs = e.ts;
+      if (typeof e.ts === "number" && (this.navigationStartUs === undefined || e.ts < this.navigationStartUs)) {
+        this.navigationStartUs = e.ts;
       }
-      continue;
+      return;
     }
 
     // First Contentful Paint marker.
     if ((name === "firstContentfulPaint" || name === "FirstContentfulPaint") && typeof e.ts === "number") {
-      if (fcpUs === undefined || e.ts < fcpUs) fcpUs = e.ts;
-      continue;
+      if (this.fcpUs === undefined || e.ts < this.fcpUs) this.fcpUs = e.ts;
+      return;
     }
 
     // LCP candidate: the LAST candidate before user input is the real LCP.
     if (name === "largestContentfulPaint::Candidate" && typeof e.ts === "number") {
       // candidates are monotonic; keep the latest timestamp seen.
-      if (lcpUs === undefined || e.ts > lcpUs) lcpUs = e.ts;
-      continue;
+      if (this.lcpUs === undefined || e.ts > this.lcpUs) this.lcpUs = e.ts;
+      return;
     }
 
     if ((name === "domContentLoadedEventEnd" || name === "DOMContentLoaded") && typeof e.ts === "number") {
-      if (dclUs === undefined || e.ts > dclUs) dclUs = e.ts;
-      continue;
+      if (this.dclUs === undefined || e.ts > this.dclUs) this.dclUs = e.ts;
+      return;
     }
 
     if ((name === "loadEventEnd" || name === "MarkLoad") && typeof e.ts === "number") {
-      if (loadUs === undefined || e.ts > loadUs) loadUs = e.ts;
-      continue;
+      if (this.loadUs === undefined || e.ts > this.loadUs) this.loadUs = e.ts;
+      return;
     }
 
     // Layout shifts: sum scores that did NOT follow recent user input.
@@ -391,10 +422,10 @@ export function analyzeEvents(events: TraceEvent[]): TraceMetrics {
       const hadRecentInput = data?.had_recent_input === true;
       const score = typeof data?.score === "number" ? data.score : undefined;
       if (!hadRecentInput && typeof score === "number") {
-        cls += score;
-        layoutShifts += 1;
+        this.cls += score;
+        this.layoutShifts += 1;
       }
-      continue;
+      return;
     }
 
     // Long tasks: complete ('X') RunTask events with dur > 50ms contribute to
@@ -402,34 +433,43 @@ export function analyzeEvents(events: TraceEvent[]): TraceMetrics {
     if (name === "RunTask" && typeof e.dur === "number") {
       const durMs = e.dur / 1000;
       if (durMs > 50) {
-        longTasks += 1;
-        longTasksTotalMs += durMs;
-        totalBlockingTimeMs += durMs - 50;
+        this.longTasks += 1;
+        this.longTasksTotalMs += durMs;
+        this.totalBlockingTimeMs += durMs - 50;
       }
-      continue;
+      return;
     }
   }
 
-  const relMs = (us: number | undefined): number | undefined =>
-    us !== undefined && navigationStartUs !== undefined ? (us - navigationStartUs) / 1000 : undefined;
+  result(): TraceMetrics {
+    const relMs = (us: number | undefined): number | undefined =>
+      us !== undefined && this.navigationStartUs !== undefined ? (us - this.navigationStartUs) / 1000 : undefined;
 
-  const metrics: PerformanceMetrics = {
-    navigationStartUs,
-    fcpMs: relMs(fcpUs),
-    lcpMs: relMs(lcpUs),
-    domContentLoadedMs: relMs(dclUs),
-    loadMs: relMs(loadUs),
-    cls: layoutShifts > 0 ? Number(cls.toFixed(4)) : 0,
-    totalBlockingTimeMs: Number(totalBlockingTimeMs.toFixed(2)),
-  };
+    const metrics: PerformanceMetrics = {
+      navigationStartUs: this.navigationStartUs,
+      fcpMs: relMs(this.fcpUs),
+      lcpMs: relMs(this.lcpUs),
+      domContentLoadedMs: relMs(this.dclUs),
+      loadMs: relMs(this.loadUs),
+      cls: this.layoutShifts > 0 ? Number(this.cls.toFixed(4)) : 0,
+      totalBlockingTimeMs: Number(this.totalBlockingTimeMs.toFixed(2)),
+    };
 
-  return {
-    metrics,
-    longTasks,
-    longTasksTotalMs: Number(longTasksTotalMs.toFixed(2)),
-    layoutShifts,
-    eventCount: events.length,
-  };
+    return {
+      metrics,
+      longTasks: this.longTasks,
+      longTasksTotalMs: Number(this.longTasksTotalMs.toFixed(2)),
+      layoutShifts: this.layoutShifts,
+      eventCount: this.eventCount,
+    };
+  }
+}
+
+/** Parse a raw Chrome trace event array into headline metrics. Pure function. */
+export function analyzeEvents(events: TraceEvent[]): TraceMetrics {
+  const acc = new TraceAccumulator();
+  for (const e of events) acc.add(e);
+  return acc.result();
 }
 
 export interface PerformanceAnalyzeInsightArgs {
@@ -475,7 +515,7 @@ export async function performanceAnalyzeInsight(
 /*
  * CDP methods/domains used:
  *   - Tracing.start (traceConfig.includedCategories, transferMode:ReportEvents)
- *   - Tracing.dataCollected   (event, buffered into the event array)
+ *   - Tracing.dataCollected   (event, written to the file as it arrives)
  *   - Tracing.end
  *   - Tracing.tracingComplete (event, awaited to know recording is flushed)
  *   - Page.enable / Page.navigate / Page.reload / Page.loadEventFired (one-shot reload path)
