@@ -147,7 +147,7 @@ import { once } from "node:events";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
-import { createDeflate, createInflate, deflateSync } from "node:zlib";
+import { createDeflate, createInflate, deflate } from "node:zlib";
 
 /** The 8 bytes every PNG starts with: \x89 P N G \r \n \x1a \n. */
 const PNG_SIGNATURE = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
@@ -173,6 +173,17 @@ const MAX_BLOCK_ROWS = 4096;
  * search under-rates exactly the long cross-row LZ77 matches the decision turns on.
  */
 const DECIDE_LEVEL = 6;
+
+/**
+ * Compressed size of one candidate block. zlib runs it on its thread pool, so the event loop (and
+ * every other call the shared server is answering) keeps moving while it works. `data` must not be
+ * written to until this settles.
+ */
+function trialSize(data: Uint8Array): Promise<number> {
+  return new Promise((resolve, reject) => {
+    deflate(data, { level: DECIDE_LEVEL }, (err, out) => (err ? reject(err) : resolve(out.length)));
+  });
+}
 
 /** Ancillary chunks that survive vertical concatenation unchanged. See the header for the policy. */
 const CARRIED_CHUNKS: readonly string[] = ["gAMA", "cHRM", "sRGB", "iCCP", "pHYs"];
@@ -618,7 +629,12 @@ class RowEncoder {
     const used = n * stride;
     const a = this.candNone.subarray(0, used);
     const b = this.candHeuristic.subarray(0, used);
-    const heuristicWins = deflateSync(b, { level: DECIDE_LEVEL }).length < deflateSync(a, { level: DECIDE_LEVEL }).length;
+    // Both trials settle before anything else happens, even if one fails: they read the candidate
+    // buffers in place, and nothing may reuse those while a trial is still running.
+    const [none, heuristic] = await Promise.allSettled([trialSize(a), trialSize(b)]);
+    if (none.status === "rejected") throw none.reason;
+    if (heuristic.status === "rejected") throw heuristic.reason;
+    const heuristicWins = heuristic.value < none.value;
     this.prevRaw.set(prev);
     this.blockRows = 0;
     // A COPY, because deflate.write() queues the view rather than reading it now: the candidate

@@ -567,3 +567,45 @@ describe.skipIf(!hasFfmpeg)("stitchPngBandsToFile : independent decode (ffmpeg)"
     180_000,
   );
 });
+
+describe("stitchPngBandsToFile : the event loop", () => {
+  // The two trial compressions per block decide the filter. Run synchronously they stop every other
+  // call the MCP server is answering, so count which zlib calls the stitcher makes. In a child
+  // process, because a mocked node:zlib would leak into every later test file.
+  test("compresses its trials off the event loop and picks what the synchronous sizes pick", () => {
+    const script = `
+      import { mock } from "bun:test";
+      const zlib = { ...(await import("node:zlib")) };
+      let sync = 0;
+      const trials = [];
+      mock.module("node:zlib", () => ({
+        ...zlib,
+        deflateSync: (...a) => (sync++, zlib.deflateSync(...a)),
+        deflate: (data, opts, cb) => {
+          const before = zlib.deflateSync(data, opts).length;
+          zlib.deflate(data, opts, (err, out) => {
+            trials.push(before === out.length);
+            cb(err, out);
+          });
+        },
+      }));
+      const { stitchPngBandsToFile } = await import(${JSON.stringify(join(import.meta.dir, "../src/png.ts"))});
+      const { readFileSync } = await import("node:fs");
+      await stitchPngBandsToFile([readFileSync(process.argv[1]), readFileSync(process.argv[1])], process.argv[2]);
+      console.log(JSON.stringify({ sync, trials: trials.length, same: trials.every(Boolean) }));
+    `;
+    return withTmp(async (dir) => {
+      const width = 1200;
+      const height = 1500;
+      const band = buildBand({ width, height, raw: ramp(width, height, width * 3, 7) });
+      writeFileSync(join(dir, "band.png"), band);
+      const r = spawnSync(process.execPath, ["-e", script, join(dir, "band.png"), join(dir, "out.png")], { encoding: "utf8" });
+      expect(r.stderr).toBe("");
+      const seen = JSON.parse(r.stdout) as { sync: number; trials: number; same: boolean };
+      expect(seen.sync).toBe(0);
+      expect(seen.trials).toBeGreaterThanOrEqual(4);
+      expect(seen.trials % 2).toBe(0);
+      expect(seen.same).toBe(true);
+    });
+  });
+});
