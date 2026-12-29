@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [3.18.0] - 2026-12-28
+
 ### Changed
 
 - **The MCP server no longer opens a WebSocket for every call.** It keeps one browser socket per endpoint and gives each call a fresh session on it, detached when the call ends, so overrides and enabled domains still reset between calls. The idle socket closes after 5 minutes and at shutdown, and a browser restart gets a new one. When the browser socket or the attach fails or takes over 2 seconds, the call dials the page socket as before, and calls to that endpoint keep doing so for a minute. The CLI, library callers, workers, recorders, mocks, screencasts, heap snapshots and traces keep their own socket. Leases, target resolution and policy checks still run on every call.
