@@ -333,17 +333,17 @@ const noSharing = new Map<string, number>();
 /**
  * Open the browser socket within `ms`, URL lookup included: every call that starts meanwhile waits
  * on this one dial. The bound is a race and not the connection's own timeout, which would become
- * the default for every command later sent on the socket. A socket that opens too late is closed.
+ * the default for every command later sent on the socket. A socket still opening then is closed.
  */
 async function dialWithin(ms: number, browserWsUrl: () => Promise<string>): Promise<CdpConnection> {
   let late = false;
+  let conn: CdpConnection | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const dial = (async () => {
-    const conn = new CdpConnection(await browserWsUrl());
+    const url = await browserWsUrl();
     if (late) throw new CdpError("browser socket opened too late");
-    await conn.connect();
-    if (late) conn.close();
-    return conn;
+    conn = new CdpConnection(url);
+    return conn.connect();
   })();
   const bound = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -353,6 +353,9 @@ async function dialWithin(ms: number, browserWsUrl: () => Promise<string>): Prom
   });
   try {
     return await Promise.race([dial, bound]);
+  } catch (e) {
+    conn?.close(); // still connecting, or refused: nobody else will close it
+    throw e;
   } finally {
     clearTimeout(timer);
   }

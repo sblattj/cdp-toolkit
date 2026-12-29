@@ -119,6 +119,7 @@ function stateFilePath(): string {
  */
 class TraceSink {
   private readonly metrics = new TraceAccumulator();
+  private discarded = false;
   private out: { path: string; file: StreamFile } | undefined;
 
   constructor(private readonly targetId: string) {}
@@ -133,6 +134,7 @@ class TraceSink {
   }
 
   add(events: TraceEvent[]): void {
+    if (this.discarded) return;
     try {
       let text = "";
       for (const e of events) {
@@ -155,6 +157,7 @@ class TraceSink {
   }
 
   discard(): void {
+    this.discarded = true;
     this.out?.file.discard();
   }
 }

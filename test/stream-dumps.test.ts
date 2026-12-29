@@ -4,7 +4,7 @@
  * fails here.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -114,12 +114,15 @@ describe("StreamFile", () => {
   });
 
   test("creates the file a dangling symlink points at", () => {
-    symlinkSync("later", join(dir, "link"));
-    const f = new StreamFile(join(dir, "link"));
+    // Through a symlinked directory, where ".." means the real parent and not the one in the path.
+    mkdirSync(join(dir, "deep", "real"), { recursive: true });
+    symlinkSync(join(dir, "deep", "real"), join(dir, "alias"));
+    symlinkSync("../later", join(dir, "alias", "link"));
+    const f = new StreamFile(join(dir, "alias", "link"));
     f.append("new");
     f.finish();
-    expect(readFileSync(join(dir, "later"), "utf8")).toBe("new");
-    expect(readdirSync(dir).sort()).toEqual(["later", "link"]);
+    expect(readFileSync(join(dir, "deep", "later"), "utf8")).toBe("new");
+    expect(readdirSync(join(dir, "deep", "real"))).toEqual(["link"]);
   });
 
   test("a process that exits mid-dump leaves no partial file", () => {

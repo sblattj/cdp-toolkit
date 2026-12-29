@@ -37,7 +37,7 @@ function throughLink(path: string): string {
       return realpathSync(at);
     } catch {
       try {
-        at = resolve(dirname(at), readlinkSync(at));
+        at = resolve(realpathSync(dirname(at)), readlinkSync(at));
       } catch {
         return at; // not a link: a new file
       }
