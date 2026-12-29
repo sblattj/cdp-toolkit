@@ -119,12 +119,17 @@ function stateFilePath(): string {
  */
 class TraceSink {
   private readonly metrics = new TraceAccumulator();
-  private readonly path: string;
-  private readonly file: StreamFile;
+  private out: { path: string; file: StreamFile } | undefined;
 
-  constructor(targetId: string) {
-    this.path = join(ARTIFACT_DIR, `trace-${shortId(targetId)}-${stamp()}.json`);
-    this.file = new StreamFile(this.path);
+  constructor(private readonly targetId: string) {}
+
+  /** Named when the first data arrives, so the name carries the time the trace stopped. */
+  private get target(): { path: string; file: StreamFile } {
+    if (!this.out) {
+      const path = join(ARTIFACT_DIR, `trace-${shortId(this.targetId)}-${stamp()}.json`);
+      this.out = { path, file: new StreamFile(path) };
+    }
+    return this.out;
   }
 
   add(events: TraceEvent[]): void {
@@ -134,22 +139,23 @@ class TraceSink {
         text += (this.metrics.eventCount === 0 ? '{"traceEvents":[' : ",") + JSON.stringify(e);
         this.metrics.add(e);
       }
-      this.file.append(text);
+      this.target.file.append(text);
     } catch (err) {
       // Runs in the socket's message handler, where a throw reaches nobody: finish() reports it.
-      this.file.fail(err);
+      this.target.file.fail(err);
     }
   }
 
   finish(): { path: string; bytes: number; events: number; metrics: TraceMetrics } {
-    if (this.metrics.eventCount === 0) this.file.append('{"traceEvents":[');
-    this.file.append('],"metadata":{"source":"cdp-toolkit"}}');
-    const bytes = this.file.finish();
-    return { path: this.path, bytes, events: this.metrics.eventCount, metrics: this.metrics.result() };
+    const { path, file } = this.target;
+    if (this.metrics.eventCount === 0) file.append('{"traceEvents":[');
+    file.append('],"metadata":{"source":"cdp-toolkit"}}');
+    const bytes = file.finish();
+    return { path, bytes, events: this.metrics.eventCount, metrics: this.metrics.result() };
   }
 
   discard(): void {
-    this.file.discard();
+    this.out?.file.discard();
   }
 }
 

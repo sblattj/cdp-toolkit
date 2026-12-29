@@ -11,17 +11,39 @@
  * append() never throws: a throw inside a socket handler reaches nobody. The first error is kept,
  * later text is dropped, and finish() throws it.
  */
-import { closeSync, openSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, openSync, readlinkSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 let counter = 0;
 
-/** The file a symlink points at, like the plain write this replaces; a new path is itself. */
+/** Files with a partial on disk. A tool's `finally` never runs when the process exits under it. */
+const open = new Set<StreamFile>();
+let exitHook = false;
+
+function discardOnExit(file: StreamFile): void {
+  open.add(file);
+  if (exitHook) return;
+  exitHook = true;
+  process.on("exit", () => {
+    for (const f of [...open]) f.discard();
+  });
+}
+
+/** The file a symlink points at, even one not created yet, like the plain write this replaces. */
 function throughLink(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
+  let at = path;
+  for (let hops = 0; hops < 40; hops++) {
+    try {
+      return realpathSync(at);
+    } catch {
+      try {
+        at = resolve(dirname(at), readlinkSync(at));
+      } catch {
+        return at; // not a link: a new file
+      }
+    }
   }
+  return path;
 }
 
 export class StreamFile {
@@ -62,6 +84,7 @@ export class StreamFile {
       if (this.fd === undefined) {
         this.partPath = `${this.path}.partial-${process.pid}-${++counter}`;
         this.fd = openSync(this.partPath, "w");
+        discardOnExit(this);
       }
       const buf = Buffer.from(piece, "utf8");
       let at = 0;
@@ -102,6 +125,7 @@ export class StreamFile {
   /** Drop the partial file. Safe to call at any time, and a no-op after finish(). */
   discard(): void {
     this.fail(new Error("discarded"));
+    open.delete(this);
     try {
       if (this.fd !== undefined) closeSync(this.fd);
     } catch {

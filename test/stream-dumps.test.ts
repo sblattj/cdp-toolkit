@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { takeHeapsnapshot } from "../src/tools/heap.ts";
@@ -17,7 +18,17 @@ let dir: string;
 const ARTIFACT_DIR = process.env.CDP_ARTIFACT_DIR ?? "/tmp/cdp-toolkit";
 const savedBase = process.env.CDP_BASE;
 const partials = (d: string) => readdirSync(d).filter((f) => f.includes(".partial-"));
-const pause = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+/** The partial file's size once it reaches `atLeast`, or whatever it is when the wait runs out. */
+async function sizeOnDisk(d: string, mine: (f: string) => boolean, atLeast: number): Promise<number> {
+  let size = 0;
+  for (let i = 0; i < 200; i++) {
+    const part = partials(d).find(mine);
+    size = part ? statSync(join(d, part)).size : 0;
+    if (size >= atLeast) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  return size;
+}
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "stream-dumps-"));
@@ -38,12 +49,12 @@ describe("heap snapshot", () => {
   test("each chunk is on disk before the next one arrives", async () => {
     const chunks = ['{"snapshot":"', "x".repeat(1000), "é".repeat(500), '"}'];
     const onDisk: number[] = [];
+    let sent = 0;
     fake.handlers["HeapProfiler.takeHeapSnapshot"] = async (_p, ctx) => {
       for (const chunk of chunks) {
         ctx.emit("HeapProfiler.addHeapSnapshotChunk", { chunk });
-        await pause();
-        const [part] = partials(dir);
-        onDisk.push(part ? statSync(join(dir, part)).size : 0);
+        sent += Buffer.byteLength(chunk);
+        onDisk.push(await sizeOnDisk(dir, () => true, sent));
       }
       return {};
     };
@@ -75,7 +86,7 @@ describe("heap snapshot", () => {
   test("a capture that fails half way leaves no file", async () => {
     fake.handlers["HeapProfiler.takeHeapSnapshot"] = async (_p, ctx) => {
       ctx.emit("HeapProfiler.addHeapSnapshotChunk", { chunk: "half" });
-      await pause();
+      expect(await sizeOnDisk(dir, () => true, 4)).toBe(4);
       throw new Error("tab crashed");
     };
     await expect(takeHeapsnapshot({ savePath: path() })).rejects.toThrow("tab crashed");
@@ -100,6 +111,28 @@ describe("StreamFile", () => {
     expect(f.finish()).toBe(3);
     expect(readFileSync(join(dir, "real"), "utf8")).toBe("new");
     expect(readdirSync(dir).sort()).toEqual(["link", "real"]);
+  });
+
+  test("creates the file a dangling symlink points at", () => {
+    symlinkSync("later", join(dir, "link"));
+    const f = new StreamFile(join(dir, "link"));
+    f.append("new");
+    f.finish();
+    expect(readFileSync(join(dir, "later"), "utf8")).toBe("new");
+    expect(readdirSync(dir).sort()).toEqual(["later", "link"]);
+  });
+
+  test("a process that exits mid-dump leaves no partial file", () => {
+    const script = `
+      const { StreamFile } = await import(${JSON.stringify(join(import.meta.dir, "../src/tools/streamFile.ts"))});
+      const { readdirSync } = await import("node:fs");
+      new StreamFile(process.argv[1] + "/a").append("x");
+      console.log(readdirSync(process.argv[1]).length);
+      process.exit(0);
+    `;
+    const r = spawnSync(process.execPath, ["-e", script, dir], { encoding: "utf8" });
+    expect(r.stdout.trim()).toBe("1");
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   test("discard removes the partial file and stops later writes", () => {
@@ -157,20 +190,16 @@ describe("trace", () => {
 
   test("events reach the disk batch by batch", async () => {
     const sizes: number[] = [];
+    const mine = (f: string) => f.startsWith("trace-") && f.includes(`.partial-${process.pid}-`);
     fake.handlers["Tracing.end"] = (_p, ctx) => {
       void (async () => {
         for (let i = 0; i < 3; i++) {
           ctx.emit("Tracing.dataCollected", { value: [{ name: `e${i}` }] });
-          await pause();
-          sizes.push(partialTraceSize());
+          sizes.push(await sizeOnDisk(ARTIFACT_DIR, mine, (sizes.at(-1) ?? 0) + 1));
         }
         ctx.emit("Tracing.tracingComplete");
       })();
       return {};
-    };
-    const partialTraceSize = () => {
-      const part = partials(ARTIFACT_DIR).find((f) => f.startsWith("trace-") && f.includes(`.partial-${process.pid}-`));
-      return part ? statSync(join(ARTIFACT_DIR, part)).size : 0;
     };
     const r = await performanceTrace({ durationMs: 1 });
     rmSync(r.path, { force: true });
