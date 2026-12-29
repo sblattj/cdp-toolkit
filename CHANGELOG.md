@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+- **The MCP server no longer opens a WebSocket for every call.** It keeps one browser socket per endpoint and gives each call a fresh session on it, detached when the call ends, so overrides and enabled domains still reset between calls. The idle socket closes after 5 minutes and at shutdown, and a browser restart gets a new one. When the browser socket or the attach fails, the call dials the page socket as before. The CLI, library callers, workers, recorders, mocks, screencasts, heap snapshots and traces keep their own socket. Leases, target resolution and policy checks still run on every call.
+- **A tall screenshot no longer stops the server while it is stitched.** The two trial compressions that pick each block's filter now run on zlib's thread pool. The files are byte for byte the same.
+- **Heap snapshots and traces are written to disk as they arrive** instead of being gathered in memory first. The content is the same. They go to a `.partial-` file beside the target that is renamed when complete, so a failed capture leaves no file and an existing one is untouched. Two consequences: the directory of `savePath` must be writable, and overwriting a file gives it default permissions.
+
+### Fixed
+
+- Two endpoints that serve only a browser socket no longer share one connection when they are used at the same time.
+- On such an endpoint, a tab that closes while a command is running now fails that command at once with `connection closed` instead of at its timeout.
+
 ## [3.17.0] - 2026-12-18
 
 ### Added
