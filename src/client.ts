@@ -29,7 +29,7 @@ import {
 } from "./frames.ts";
 
 import { detectEndpoint, resetEndpointCache, type CdpTransport } from "./cdp/endpoint.ts";
-import { openSession, withBrowserSocket, type PageConnection } from "./cdp/session.ts";
+import { disposeSharedSockets, openSession, openSharedSession, withBrowserSocket, type PageConnection } from "./cdp/session.ts";
 import { markHiddenTargets } from "./cdp/hiddenTabs.ts";
 export { SessionConnection, withBrowserSocket, type PageConnection } from "./cdp/session.ts";
 /**
@@ -230,6 +230,7 @@ const knownTransports = new Map<string, CdpTransport>();
 export function resetTransportCache(): void {
   knownTransports.clear();
   resetEndpointCache();
+  disposeSharedSockets();
 }
 
 async function httpJson<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -502,10 +503,35 @@ export async function openPage(
   // target has no socket to dial (see getTargetsOverBrowserWs).
   const target = await resolveTarget(selector, opts);
   opts.signal?.throwIfAborted();
-  const conn = target.webSocketDebuggerUrl
-    ? await new CdpConnection(target.webSocketDebuggerUrl, opts).connect()
-    : await openSession(target.id, opts);
-  return { conn, target };
+  return { conn: await connectTo(target, opts), target };
+}
+
+/**
+ * `openPage` for a connection that lives for ONE tool call. In the MCP server it is a fresh session
+ * on the endpoint's kept browser socket, so a call opens no socket of its own; everywhere else, and
+ * whenever that is not possible, it is `openPage`'s own socket.
+ *
+ * Use `openPage` for anything that holds its connection across calls (recorder, mocks, screencast)
+ * or streams a lot through it (heap snapshot, trace): a big dump on the shared socket would sit in
+ * front of every other call's reply. Workers also keep their own socket.
+ */
+export async function openPageForCall(
+  selector: TargetSelector,
+  opts: { timeoutMs?: number; lease?: string } = {},
+): Promise<{ conn: PageConnection; target: Target }> {
+  const target = await resolveTarget(selector, opts);
+  const shared =
+    target.webSocketDebuggerUrl && !isWorkerTargetType(target.type)
+      ? await openSharedSession(target.id, browserWsUrl, opts)
+      : undefined;
+  return { conn: shared ?? (await connectTo(target, opts)), target };
+}
+
+/** The target's own socket, or a session where the endpoint serves none. */
+async function connectTo(target: Target, opts: { timeoutMs?: number }): Promise<PageConnection> {
+  return target.webSocketDebuggerUrl
+    ? new CdpConnection(target.webSocketDebuggerUrl, opts).connect()
+    : openSession(target.id, opts);
 }
 
 /**
@@ -517,7 +543,7 @@ export async function withPage<T>(
   fn: (conn: PageConnection, target: Target) => Promise<T>,
   opts: { timeoutMs?: number; lease?: string } = {},
 ): Promise<T> {
-  const { conn, target } = await openPage(selector, opts);
+  const { conn, target } = await openPageForCall(selector, opts);
   try {
     return await fn(conn, target);
   } finally {

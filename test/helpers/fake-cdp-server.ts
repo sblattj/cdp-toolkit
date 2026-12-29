@@ -81,6 +81,10 @@ const DEFAULT_TARGETS: FakeTarget[] = [{ id: "PAGE1", type: "page", title: "Fake
 export class FakeCdpServer {
   readonly requests: RecordedRequest[] = [];
   readonly messages: RecordedMessage[] = [];
+  /** One entry per WebSocket opened: the page target id, or "browser". */
+  readonly sockets: string[] = [];
+  /** WebSockets open right now. */
+  openSockets = 0;
   browser: string;
   targets: FakeTarget[];
   /** Per-method handlers; assign more at any time (`fake.handlers["Foo.bar"] = () => ({})`). */
@@ -129,6 +133,8 @@ export class FakeCdpServer {
       port,
       fetch: (req: Request, server: BunServer) => this.onFetch(req, server),
       websocket: {
+        open: () => void this.openSockets++,
+        close: () => void this.openSockets--,
         message: (ws: WsLike, raw: string | Buffer) => void this.onWsMessage(ws, raw),
       },
     });
@@ -145,6 +151,7 @@ export class FakeCdpServer {
   reset(): void {
     this.requests.length = 0;
     this.messages.length = 0;
+    this.sockets.length = 0;
     this.browser = this.initial.browser;
     this.targets = this.initial.targets.map((t) => ({ ...t }));
     this.handlers = { ...this.initial.handlers };
@@ -184,7 +191,9 @@ export class FakeCdpServer {
       if (targetId !== "browser" && !this.targets.some((t) => t.id === targetId)) {
         return new Response("no such target", { status: 404 });
       }
-      return server.upgrade(req, { data: { targetId } }) ? undefined : new Response("upgrade failed", { status: 400 });
+      if (!server.upgrade(req, { data: { targetId } })) return new Response("upgrade failed", { status: 400 });
+      this.sockets.push(targetId);
+      return undefined;
     }
 
     this.requests.push({ path: path + url.search });

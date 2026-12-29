@@ -2,10 +2,10 @@
  * CDP implementation of the browser-neutral Driver contract in ../driver.ts (ADR-001). A thin
  * wrapper: every command goes over client.ts's CdpConnection, so the per-command timeout that
  * prevents a wedged-tab hang applies exactly as in tools/. lifetime is "per-call": page() opens
- * one connection via openPage and holds it for the PageDriver's life; release() closes it. Uid
+ * one connection via openPageForCall and holds it for the PageDriver's life; release() closes it. Uid
  * codec (scheme "cdp"): `cdp:<backendDOMNodeId>`, or a bare legacy numeric uid, per THE UID CODEC block in ../driver.ts.
  */
-import { CdpConnection, CdpError, listTargets, openBrowser, openPage, resolveTarget, type PageConnection } from "../client.ts";
+import { CdpConnection, CdpError, listTargets, openBrowser, openPageForCall, resolveTarget, type PageConnection } from "../client.ts";
 import { openSession } from "./session.ts";
 import { closeRespectingBeforeUnload } from "./guardedClose.ts";
 import { takeFirstDocument, watchFirstDocument } from "./firstDocument.ts";
@@ -2293,7 +2293,7 @@ class CdpBrowserDriver implements BrowserDriver {
     return { id: target.id, url: target.url, title: target.title, type: target.type };
   }
   async page(selector: TargetSelector): Promise<PageDriver> {
-    const { conn, target } = await openPage(selector).catch(noSuchTarget);
+    const { conn, target } = await openPageForCall(selector).catch(noSuchTarget);
     // Deliberately NOT enabling ANY domain here (previously eagerly enabled Page+Runtime on every
     // acquisition, which is exactly the "no eager domain enabling" policy violation this migration
     // fixed: click/hover/drag/fill/etc never enabled any domain under the legacy tools/input.ts,

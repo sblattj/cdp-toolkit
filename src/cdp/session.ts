@@ -22,8 +22,12 @@
  * twice to one target yields two distinct ids, and detaching one leaves the
  * other working. So concurrent calls can and should share a single browser
  * socket. What they must not do is close it while another call is still using
- * it, hence the refcount: the socket opens on the first borrower and closes
- * after the last one releases.
+ * it, hence the refcount: the socket opens on the first borrower and, after
+ * the last one releases, closes (CLI, library) or waits for the next call (MCP
+ * server, IDLE_SOCKET_MS).
+ *
+ * ALSO USED WHERE CHROME DOES SERVE PAGE SOCKETS: in the MCP server a one-shot
+ * call borrows this socket instead of dialing its own (openSharedSession).
  *
  * THE WEDGED-TAB PROPERTY IS PRESERVED, and it is the reason the toolkit is
  * worth pointing at a browser with a wedged tab in it. A command to a hung
@@ -33,78 +37,118 @@
  * call that named it.
  */
 import { CdpConnection, CdpError, DEFAULT_TIMEOUT_MS } from "../client.ts";
+import { currentEndpoint } from "../endpoints.ts";
+import { isLongLivedProcess } from "../leases.ts";
 import { detectEndpoint, forgetEndpoint } from "./endpoint.ts";
 
 type EventHandler = (params: Record<string, unknown>, sessionId?: string) => void;
 
 /* ----------------------------- shared browser socket ----------------------------- */
 
-let shared: { conn: CdpConnection; refs: number; url: string } | undefined;
-let opening: Promise<CdpConnection> | undefined;
+/**
+ * How long the MCP server keeps an unused browser socket. Agents leave seconds to minutes between
+ * calls. The idle socket has nothing attached to it, so it holds no tab awake and keeps no state.
+ */
+const IDLE_SOCKET_MS = 5 * 60_000;
+
+interface SharedSocket {
+  readonly key: string;
+  readonly conn: CdpConnection;
+  refs: number;
+  idle?: ReturnType<typeof setTimeout>;
+}
+
+/** Keyed by endpoint base: named endpoints are separate browsers, so they never share a socket. */
+const sockets = new Map<string, SharedSocket>();
+const opening = new Map<string, Promise<SharedSocket>>();
+
+/** Dial the browser socket of an endpoint that serves no `/json` (see ./endpoint.ts). */
+async function dialDetected(): Promise<CdpConnection> {
+  const { browserWsUrl } = await detectEndpoint();
+  try {
+    return await new CdpConnection(browserWsUrl).connect();
+  } catch (error) {
+    // The detection is cached, and a Chrome restart mints a new browser
+    // uuid, so a URL that stopped answering may just be stale: forget it and
+    // detect once more. Same URL again (CDP_BROWSER_WS, or Chrome really is
+    // down) means there is nothing newer to try.
+    forgetEndpoint();
+    const fresh = (await detectEndpoint().catch(() => undefined))?.browserWsUrl;
+    if (!fresh || fresh === browserWsUrl) throw error;
+    return new CdpConnection(fresh).connect();
+  }
+}
 
 /**
- * Borrow the shared browser socket, opening it if nobody holds one.
+ * Borrow the endpoint's shared browser socket, opening it if there is none.
  *
  * `opening` deduplicates a concurrent first borrow: two calls that arrive
  * together must end up on ONE socket, not race to open two and leak the loser.
  */
-async function acquireBrowserConn(): Promise<CdpConnection> {
-  if (shared) {
-    shared.refs++;
-    return shared.conn;
+async function acquireBrowserConn(dial: () => Promise<CdpConnection> = dialDetected): Promise<SharedSocket> {
+  const key = currentEndpoint().base;
+  for (;;) {
+    const held = sockets.get(key);
+    if (held?.conn.isOpen) {
+      held.refs++;
+      clearTimeout(held.idle);
+      return held;
+    }
+    // The browser went away under it. Its borrowers already got "connection closed".
+    if (held) retire(held);
+    let pending = opening.get(key);
+    if (!pending) {
+      pending = dial()
+        .then((conn) => {
+          const socket: SharedSocket = { key, conn, refs: 0 };
+          sockets.set(key, socket);
+          return socket;
+        })
+        .finally(() => opening.delete(key));
+      opening.set(key, pending);
+    }
+    await pending;
   }
-  if (!opening) {
-    opening = (async () => {
-      let { browserWsUrl } = await detectEndpoint();
-      let conn: CdpConnection;
-      try {
-        conn = await new CdpConnection(browserWsUrl).connect();
-      } catch (error) {
-        // The detection is cached, and a Chrome restart mints a new browser
-        // uuid, so a URL that stopped answering may just be stale: forget it and
-        // detect once more. Same URL again (CDP_BROWSER_WS, or Chrome really is
-        // down) means there is nothing newer to try.
-        forgetEndpoint();
-        const fresh = (await detectEndpoint().catch(() => undefined))?.browserWsUrl;
-        if (!fresh || fresh === browserWsUrl) throw error;
-        browserWsUrl = fresh;
-        conn = await new CdpConnection(browserWsUrl).connect();
-      }
-      shared = { conn, refs: 0, url: browserWsUrl };
-      return conn;
-    })().finally(() => {
-      opening = undefined;
-    });
-  }
-  const conn = await opening;
-  // `shared` is set by the block above before it resolves; a concurrent
-  // release cannot have run in between, because releasing requires a ref and
-  // this borrower has not taken one yet.
-  shared!.refs++;
-  return conn;
 }
 
-/** Return a borrow. The socket closes when the last holder lets go. */
-function releaseBrowserConn(): void {
-  if (!shared) return;
-  shared.refs--;
-  if (shared.refs <= 0) {
-    const { conn } = shared;
-    shared = undefined;
-    conn.close();
+/** Give no further borrower this socket. It closes once the current ones let go. */
+function retire(socket: SharedSocket): void {
+  clearTimeout(socket.idle);
+  if (sockets.get(socket.key) === socket) sockets.delete(socket.key);
+  if (socket.refs <= 0) socket.conn.close();
+}
+
+/**
+ * Return a borrow. After the last one the MCP server keeps the socket for the next call; the CLI
+ * and library callers close it at once, because an open socket would keep their process alive.
+ */
+function releaseBrowserConn(socket: SharedSocket): void {
+  socket.refs--;
+  if (socket.refs > 0) return;
+  if (!isLongLivedProcess() || !socket.conn.isOpen || sockets.get(socket.key) !== socket) return retire(socket);
+  socket.idle = setTimeout(() => retire(socket), IDLE_SOCKET_MS);
+  (socket.idle as { unref?: () => void }).unref?.();
+}
+
+/** Close every shared browser socket: the MCP server's shutdown path, and a test seam. */
+export function disposeSharedSockets(): void {
+  for (const socket of [...sockets.values()]) {
+    socket.refs = 0;
+    retire(socket);
   }
+  noSharing.clear();
 }
 
 /**
  * Run `fn` on the shared browser socket. The browser-domain counterpart of
- * client.ts's `withPage`, and the only way this module opens a socket.
+ * client.ts's `withPage`.
  */
 export async function withBrowserSocket<T>(fn: (conn: CdpConnection) => Promise<T>): Promise<T> {
-  const conn = await acquireBrowserConn();
+  const socket = await acquireBrowserConn();
   try {
-    return await fn(conn);
+    return await fn(socket.conn);
   } finally {
-    releaseBrowserConn();
+    releaseBrowserConn(socket);
   }
 }
 
@@ -118,14 +162,33 @@ export async function withBrowserSocket<T>(fn: (conn: CdpConnection) => Promise<
  * them through the shared `PageConnection` type below.
  */
 export class SessionConnection {
+  /** No command goes out any more: the caller closed this, or the browser ended the session. */
   private detached = false;
+  private released = false;
   private readonly offs: Array<() => void> = [];
+  private readonly pending = new Set<(e: Error) => void>();
+  private readonly offDetached: () => void;
 
   constructor(
     private readonly browser: CdpConnection,
     readonly sessionId: string,
     private readonly opts: { timeoutMs?: number } = {},
-  ) {}
+    private readonly release: () => void = () => {},
+  ) {
+    // When the tab goes away Chrome closes a per-target socket but never answers a session's
+    // pending commands, so fail them here instead of leaving each one to its timeout.
+    this.offDetached = browser.on("Target.detachedFromTarget", (params, parentSession) => {
+      if (parentSession || params.sessionId !== this.sessionId) return;
+      this.detached = true;
+      this.rejectPending("connection closed");
+    });
+  }
+
+  private rejectPending(message: string): void {
+    const waiting = [...this.pending];
+    this.pending.clear();
+    for (const reject of waiting) reject(new CdpError(message));
+  }
 
   /** Send over this session. Same timeout semantics as CdpConnection.send. */
   send<T = Record<string, unknown>>(
@@ -136,9 +199,15 @@ export class SessionConnection {
     if (this.detached) return Promise.reject(new CdpError("connection not open"));
     // An explicit sessionId wins, so a caller that attached a NESTED session of
     // its own (cdp/workers.ts does this for ServiceWorker) still addresses it.
-    return this.browser.send<T>(method, params, {
-      timeoutMs: opts.timeoutMs ?? this.opts.timeoutMs,
-      sessionId: opts.sessionId ?? this.sessionId,
+    return new Promise<T>((resolve, reject) => {
+      this.pending.add(reject);
+      this.browser
+        .send<T>(method, params, {
+          timeoutMs: opts.timeoutMs ?? this.opts.timeoutMs,
+          sessionId: opts.sessionId ?? this.sessionId,
+        })
+        .then(resolve, reject)
+        .finally(() => this.pending.delete(reject));
     });
   }
 
@@ -189,14 +258,19 @@ export class SessionConnection {
    * already gone is not a caller's problem.
    */
   close(): void {
-    if (this.detached) return;
-    this.detached = true;
+    if (this.released) return;
+    this.released = true;
+    this.offDetached();
     for (const off of this.offs) off();
     this.offs.length = 0;
-    void this.browser.send("Target.detachFromTarget", { sessionId: this.sessionId }).catch(() => {
-      /* target already gone */
-    });
-    releaseBrowserConn();
+    if (!this.detached) {
+      this.detached = true;
+      this.rejectPending("closed by caller");
+      void this.browser.send("Target.detachFromTarget", { sessionId: this.sessionId }).catch(() => {
+        /* target already gone */
+      });
+    }
+    this.release();
   }
 }
 
@@ -225,22 +299,77 @@ export interface PageConnection {
   close(): void;
 }
 
+async function attach(socket: SharedSocket, targetId: string, opts: { timeoutMs?: number }, attachMs?: number): Promise<SessionConnection> {
+  try {
+    const { sessionId } = await socket.conn.send<{ sessionId?: string }>(
+      "Target.attachToTarget",
+      { targetId, flatten: true },
+      { timeoutMs: attachMs ?? opts.timeoutMs },
+    );
+    if (!sessionId) throw new CdpError(`Target.attachToTarget returned no sessionId for ${targetId}`);
+    return new SessionConnection(socket.conn, sessionId, opts, () => releaseBrowserConn(socket));
+  } catch (e) {
+    releaseBrowserConn(socket);
+    throw e;
+  }
+}
+
 /** Attach to one target and wrap the session. The caller closes it. */
 export async function openSession(
   targetId: string,
   opts: { timeoutMs?: number } = {},
 ): Promise<SessionConnection> {
-  const browser = await acquireBrowserConn();
+  return attach(await acquireBrowserConn(), targetId, opts);
+}
+
+/* ---------------------- sharing on endpoints with page sockets ---------------------- */
+
+/** Bound on opening the shared socket and on attaching. Past it the call dials its own socket. */
+const SHARE_STEP_MS = 2_000;
+/** How long an endpoint whose browser socket failed is left alone before it is tried again. */
+const SHARE_RETRY_MS = 60_000;
+const noSharing = new Map<string, number>();
+
+/**
+ * A session for ONE call on the endpoint's kept browser socket, or undefined when the caller should
+ * dial the target's own socket instead. MCP server only: a one-shot process gains nothing.
+ *
+ * WHY A SESSION PER CALL AND NOT A KEPT SOCKET PER TAB. A DevTools connection carries state: enabled
+ * domains, overrides, object handles. On a kept page socket a second Runtime.enable replays no
+ * execution contexts (measured), which the `context` parameter depends on, and the idle connection
+ * would keep the tab's workers from being evicted. A new session starts clean and its detach clears
+ * the same things closing a page socket does.
+ *
+ * Attaching changes nothing in the page, so any failure here is safe to answer with a fresh dial,
+ * and errors about a missing target keep the wording they always had.
+ */
+export async function openSharedSession(
+  targetId: string,
+  browserWsUrl: () => Promise<string>,
+  opts: { timeoutMs?: number } = {},
+): Promise<SessionConnection | undefined> {
+  if (!isLongLivedProcess()) return undefined;
+  const key = currentEndpoint().base;
+  if ((noSharing.get(key) ?? 0) > Date.now()) return undefined;
+  let socket: SharedSocket;
   try {
-    const { sessionId } = await browser.send<{ sessionId?: string }>(
-      "Target.attachToTarget",
-      { targetId, flatten: true },
-      { timeoutMs: opts.timeoutMs },
-    );
-    if (!sessionId) throw new CdpError(`Target.attachToTarget returned no sessionId for ${targetId}`);
-    return new SessionConnection(browser, sessionId, opts);
-  } catch (e) {
-    releaseBrowserConn();
-    throw e;
+    socket = await acquireBrowserConn(async () => {
+      const conn = new CdpConnection(await browserWsUrl(), { timeoutMs: SHARE_STEP_MS });
+      return conn.connect().catch((e: unknown) => {
+        conn.close();
+        throw e;
+      });
+    });
+  } catch {
+    noSharing.set(key, Date.now() + SHARE_RETRY_MS);
+    return undefined;
+  }
+  try {
+    return await attach(socket, targetId, opts, Math.min(opts.timeoutMs ?? SHARE_STEP_MS, SHARE_STEP_MS));
+  } catch {
+    // An unknown target, or a socket that no longer reaches this browser. Do not hand it out again:
+    // closing it also ends a session whose late reply nobody is waiting for.
+    retire(socket);
+    return undefined;
   }
 }

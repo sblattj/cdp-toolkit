@@ -46,6 +46,7 @@ import { closeOwnedTabs, watchParent } from "./ownedTabs.ts";
 import { disposeBrowserSession } from "./tools/browser-session.ts";
 import { disposeHiddenTabs } from "./cdp/hiddenTabs.ts";
 import { disposePopupWatchers } from "./cdp/popupWatch.ts";
+import { disposeSharedSockets } from "./cdp/session.ts";
 import { toolAvailability } from "./capabilities.ts";
 import { assertFirefoxToolArgs, FIREFOX_TOOLS } from "./firefox-tools.ts";
 import { leaseFromArgs, markLongLivedProcess, withLeaseScope } from "./leases.ts";
@@ -558,6 +559,8 @@ async function run(argv: string[]): Promise<void> {
     // Hidden tabs (CDP_HIDDEN_TABS): the user can neither see nor close them, so close every one
     // and their owner connection. A no-op when none were opened.
     await disposeHiddenTabs().catch(() => undefined);
+    // The browser socket that calls share (./cdp/session.ts).
+    disposeSharedSockets();
     // Close the active transport last, so a tool call still in flight over it cannot outlive the
     // browser resources it was driving. For http this also stops accepting new connections.
     if (stdioHandle) await stdioHandle.close().catch(() => undefined);
