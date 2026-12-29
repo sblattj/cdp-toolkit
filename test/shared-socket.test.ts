@@ -135,11 +135,16 @@ describe("shared browser socket", () => {
   });
 
   test("a restarted browser gets a new socket", async () => {
-    await evaluate("PAGE1");
+    let asked = false;
+    fake.handlers["Page.reload"] = () => new Promise(() => void (asked = true));
+    const { conn } = await openPageForCall("PAGE1");
+    const lost = conn.send("Page.reload").catch((e: Error) => e.message);
+    await until(() => asked);
     const port = Number(new URL(fake.base).port);
     await fake.stop();
+    expect(await lost).toContain("connection closed");
+    conn.close();
     await fake.start(port);
-    await until(() => fake.openSockets === 0);
     await evaluate("PAGE1");
     expect(fake.sockets).toEqual(["browser", "browser"]);
   });
@@ -148,6 +153,34 @@ describe("shared browser socket", () => {
     fake.handlers["Target.attachToTarget"] = () => {
       throw new Error("Not allowed");
     };
+    expect((await evaluate("PAGE1")).result.value).toBe(2);
+    await evaluate("PAGE1");
+    // The refusal is remembered: the second call does not try the browser socket again.
+    expect(fake.sockets).toEqual(["browser", "PAGE1", "PAGE1"]);
+    await until(() => fake.openSockets === 0);
+  });
+
+  test("a slow command keeps the normal timeout, not the bound on opening the socket", async () => {
+    fake.handlers["Runtime.evaluate"] = async () => {
+      await new Promise((r) => setTimeout(r, 2_300));
+      return { result: { type: "number", value: 2 } };
+    };
+    expect((await evaluate("PAGE1")).result.value).toBe(2);
+    expect(fake.sockets).toEqual(["browser"]);
+  });
+
+  test("a browser that never says where its socket is delays calls once, not forever", async () => {
+    fake.hangHttp.add("/json/version");
+    const started = performance.now();
+    await Promise.all([evaluate("PAGE1"), evaluate("PAGE2")]);
+    expect(performance.now() - started).toBeLessThan(4_500);
+    await evaluate("PAGE1");
+    expect(fake.sockets.sort()).toEqual(["PAGE1", "PAGE1", "PAGE2"]);
+    expect(fake.requests.filter((r) => r.path === "/json/version").length).toBe(1);
+  });
+
+  test("an attach that never answers falls back", async () => {
+    fake.handlers["Target.attachToTarget"] = () => new Promise(() => {});
     expect((await evaluate("PAGE1")).result.value).toBe(2);
     expect(fake.sockets).toEqual(["browser", "PAGE1"]);
     await until(() => fake.openSockets === 0);

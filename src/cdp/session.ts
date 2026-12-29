@@ -331,6 +331,34 @@ const SHARE_RETRY_MS = 60_000;
 const noSharing = new Map<string, number>();
 
 /**
+ * Open the browser socket within `ms`, URL lookup included: every call that starts meanwhile waits
+ * on this one dial. The bound is a race and not the connection's own timeout, which would become
+ * the default for every command later sent on the socket. A socket that opens too late is closed.
+ */
+async function dialWithin(ms: number, browserWsUrl: () => Promise<string>): Promise<CdpConnection> {
+  let late = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const dial = (async () => {
+    const conn = new CdpConnection(await browserWsUrl());
+    if (late) throw new CdpError("browser socket opened too late");
+    await conn.connect();
+    if (late) conn.close();
+    return conn;
+  })();
+  const bound = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      late = true;
+      reject(new CdpError(`browser socket did not open within ${ms}ms`));
+    }, ms);
+  });
+  try {
+    return await Promise.race([dial, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * A session for ONE call on the endpoint's kept browser socket, or undefined when the caller should
  * dial the target's own socket instead. MCP server only: a one-shot process gains nothing.
  *
@@ -353,23 +381,19 @@ export async function openSharedSession(
   if ((noSharing.get(key) ?? 0) > Date.now()) return undefined;
   let socket: SharedSocket;
   try {
-    socket = await acquireBrowserConn(async () => {
-      const conn = new CdpConnection(await browserWsUrl(), { timeoutMs: SHARE_STEP_MS });
-      return conn.connect().catch((e: unknown) => {
-        conn.close();
-        throw e;
-      });
-    });
+    socket = await acquireBrowserConn(() => dialWithin(SHARE_STEP_MS, browserWsUrl));
   } catch {
     noSharing.set(key, Date.now() + SHARE_RETRY_MS);
     return undefined;
   }
   try {
     return await attach(socket, targetId, opts, Math.min(opts.timeoutMs ?? SHARE_STEP_MS, SHARE_STEP_MS));
-  } catch {
-    // An unknown target, or a socket that no longer reaches this browser. Do not hand it out again:
-    // closing it also ends a session whose late reply nobody is waiting for.
+  } catch (e) {
+    // An unknown target can also mean the socket still reaches a browser that was replaced, so do
+    // not hand it out again. It closes, and with it any session attached after the bound, once the
+    // calls still on it end. Any other refusal would only repeat, so leave the endpoint alone too.
     retire(socket);
+    if (!/no target with given id/i.test(String(e))) noSharing.set(key, Date.now() + SHARE_RETRY_MS);
     return undefined;
   }
 }

@@ -96,6 +96,8 @@ export class FakeCdpServer {
    * Chrome that serves only the browser socket.
    */
   failHttp: Record<string, number> = {};
+  /** HTTP paths that accept the request and never answer. */
+  hangHttp = new Set<string>();
   /**
    * When true, every Target.createTarget reply is followed by a Target.targetInfoChanged event for
    * the new id on the same socket, the way a real browser adopts a new tab. Off by default, so
@@ -157,6 +159,7 @@ export class FakeCdpServer {
     this.handlers = { ...this.initial.handlers };
     this.nextTarget = 2;
     this.failHttp = {};
+    this.hangHttp.clear();
     this.emitTargetInfoChanged = false;
   }
 
@@ -180,7 +183,7 @@ export class FakeCdpServer {
     };
   }
 
-  private onFetch(req: Request, server: BunServer): Response | undefined {
+  private onFetch(req: Request, server: BunServer): Response | Promise<Response> | undefined {
     const url = new URL(req.url);
     const path = url.pathname;
 
@@ -197,6 +200,7 @@ export class FakeCdpServer {
     }
 
     this.requests.push({ path: path + url.search });
+    if (this.hangHttp.has(path)) return new Promise<Response>(() => {});
     const failsLeft = this.failHttp[path] ?? 0;
     if (failsLeft > 0) {
       this.failHttp[path] = failsLeft - 1;
